@@ -12,7 +12,7 @@ from config import get_settings
 logger = logging.getLogger("civiclens.routing")
 
 
-async def route_and_assign_complaint(
+def route_and_assign_complaint(
     complaint_id: str,
     ai_result: Dict[str, Any],
     latitude: Optional[float] = None,
@@ -135,8 +135,8 @@ async def route_and_assign_complaint(
 
     # 7. Record Immutable Audit Log Entry
     notes_parts = [
-        f"AI categorized as '{category}'",
-        f"severity '{severity}'",
+        f"{ai_result['model']} categorized as '{category}'",
+        f"estimated severity '{severity}'" if severity else "severity awaiting review",
         f"confidence {confidence:.2f}"
     ]
     if ward_name:

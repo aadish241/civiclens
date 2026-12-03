@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     supabase_service_role_key: str
     civiclens_database_url: SecretStr | None = None
 
-    # Gemini (Phase 3)
+    # Accepted for compatibility with existing backend .env files.
     gemini_api_key: str = ""
 
     # Server

@@ -288,6 +288,7 @@ export default function ComplaintDetailScreen({ route, navigation }) {
   const assessmentUnavailable =
     complaint.ai_description?.startsWith('Analysis encountered error:') ||
     complaint.ai_description?.startsWith('Gemini was unavailable.') ||
+    complaint.ai_description?.startsWith('Automatic classification is temporarily unavailable.') ||
     complaint.ai_description?.startsWith('Automatic assessment could not be completed.');
   const awaitingAssessment = assessmentUnavailable &&
     ['Submitted', 'Processing', 'Low-Confidence'].includes(complaint.status);
@@ -584,7 +585,7 @@ export default function ComplaintDetailScreen({ route, navigation }) {
             {complaint.ai_description && !assessmentUnavailable && (
               <View style={{ marginBottom: complaint.description ? Spacing.md : 0 }}>
                 <View style={styles.aiBadgeRow}>
-                  <Text style={styles.aiBadgeText}>🤖 Gemini Multimodal Analysis</Text>
+                  <Text style={styles.aiBadgeText}>Photo assessment</Text>
                 </View>
                 <Text style={styles.aiDescriptionText}>{complaint.ai_description}</Text>
               </View>
@@ -615,7 +616,7 @@ export default function ComplaintDetailScreen({ route, navigation }) {
                 {complaint.status === 'Escalated' && 'SLA breached — escalated to supervisory officer.'}
                 {complaint.status === 'Reopened' && 'Resolution was disputed by citizen.'}
                 {complaint.status === 'Low-Confidence' && 'Held in human inspection triage queue.'}
-                {complaint.status === 'Processing' && 'Gemini AI is analyzing image and routing.'}
+                {complaint.status === 'Processing' && 'Checking the photo and finding the responsible department.'}
               </Text>
             </View>
           )}

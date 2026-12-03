@@ -1,0 +1,106 @@
+import asyncio
+from pathlib import Path
+import sys
+from unittest.mock import MagicMock
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from PIL import UnidentifiedImageError
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import ai_service
+import main
+import routing_service
+
+DEMO = Path(__file__).resolve().parents[2] / "demo" / "thapar"
+
+
+@pytest.mark.parametrize(("filename", "category"), [
+    ("pothole", "pothole"), ("garbage", "garbage"), ("water-leak", "water_leak"),
+    ("streetlight", "streetlight"), ("drain-cover", "other"),
+])
+def test_classifies_stored_photos_with_local_clip(monkeypatch, filename, category):
+    url = f"{ai_service.get_settings().supabase_url}/storage/v1/object/public/complaint-photos/test.jpg"
+    requests = []
+
+    def serve_photo(request):
+        requests.append((request.method, str(request.url)))
+        return httpx.Response(200, content=(DEMO / f"{filename}.jpg").read_bytes())
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(ai_service.httpx, "AsyncClient",
+                        lambda **kw: client(transport=httpx.MockTransport(serve_photo), **kw))
+    result = asyncio.run(ai_service.analyze_complaint_image(url, "unrelated citizen note"))
+    assert result["model"] == "CLIP ViT-B/32" and result["category"] == category
+    assert result["is_civic_issue"] and 0 < result["confidence_score"] <= 1
+    assert result["severity"] in {"low", "medium", "high"}
+    assert requests == [("GET", url)]
+
+
+def test_bad_image_goes_to_review_without_an_assessment():
+    with pytest.raises(UnidentifiedImageError):
+        asyncio.run(ai_service.analyze_image_bytes(b"broken", "image/jpeg"))
+
+
+@pytest.mark.parametrize(("score", "civic", "status"), [
+    (0.99, True, "Assigned"), (0.49, True, "Low-Confidence"), (0.99, False, "Low-Confidence"),
+])
+def test_routing_uses_score_and_civic_decision(monkeypatch, score, civic, status):
+    db = MagicMock()
+    db.table.return_value.select.return_value.eq.return_value.is_.return_value.execute.return_value.data = [
+        {"department_id": "dept", "departments": {"name": "Maintenance"}}]
+    monkeypatch.setattr(routing_service, "supabase_admin", db)
+    result = routing_service.route_and_assign_complaint("ticket", {
+        "model": ai_service.MODEL_NAME, "category": "other", "severity": "medium" if civic else None,
+        "confidence_score": score, "is_civic_issue": civic, "ai_description": "test",
+    })
+    assert result["status"] == status
+    assert ai_service.MODEL_NAME in db.table.return_value.insert.call_args.args[0]["notes"]
+
+
+def test_saved_gemini_failures_and_interrupted_claims_are_requeued_with_guards(monkeypatch):
+    db = MagicMock()
+    table = db.table.return_value
+    query = table.select.return_value
+    filtered = query.in_.return_value.lt.return_value.or_
+    filtered.return_value.order.return_value.limit.return_value.execute.return_value.data = [{
+        "id": "ticket", "status": "Low-Confidence", "updated_at": "original",
+    }]
+    monkeypatch.setattr(main, "supabase_admin", db)
+    main.requeue_provider_failure()
+    conditions = filtered.call_args.args[0]
+    assert ai_service.LEGACY_GEMINI_FAILURE in conditions and ai_service.GEMINI_OUTAGE_NOTE in conditions
+    assert "and(status.eq.Processing,category.eq.pending)" in conditions
+    table.update.assert_called_once_with({"category": "pending", "status": "Submitted"})
+    update = table.update.return_value
+    update.eq.assert_called_once_with("id", "ticket")
+    update.eq.return_value.eq.assert_called_once_with("status", "Low-Confidence")
+    update.eq.return_value.eq.return_value.eq.assert_called_once_with("updated_at", "original")
+
+
+def test_admin_probe_runs_actual_classifier():
+    client = TestClient(main.app)
+    url = "/api/admin/diagnostics/classifier"
+    assert client.post(url).status_code == 401
+    main.app.dependency_overrides[main.active_admin] = lambda: {"id": "diagnostic-test"}
+    try:
+        response = client.post(url)
+        assert response.status_code == 200
+        assert response.json()["model"] == ai_service.MODEL_NAME
+        assert response.json()["category"] == "pothole"
+    finally:
+        del main.app.dependency_overrides[main.active_admin]
+
+
+def test_unavailable_encoder_saves_unassessed_report(monkeypatch):
+    async def unavailable(*args):
+        raise ai_service.ClassifierUnavailable("The CLIP image encoder could not be loaded.")
+    db = MagicMock()
+    monkeypatch.setattr(main, "analyze_complaint_image", unavailable)
+    monkeypatch.setattr(main, "supabase_admin", db)
+    result = asyncio.run(main.run_complaint_pipeline("ticket", "photo"))
+    assert result["provider_unavailable"]
+    saved = db.table.return_value.update.call_args.args[0]
+    assert saved["ai_description"] == ai_service.OUTAGE_NOTE
+    assert saved["severity"] is None and saved["confidence_score"] is None

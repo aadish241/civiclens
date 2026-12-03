@@ -152,7 +152,7 @@ function overview(data, days) {
     heading(
       'City overview',
       'Complaint activity and service performance across Patiala.',
-      button('check-gemini', 'Check Gemini') + dateSelector,
+      button('check-classifier', 'Check classifier') + dateSelector,
     ) +
     `<div class="tiles">${tiles}</div><div class="charts">` +
     section(

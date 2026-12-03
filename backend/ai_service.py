@@ -1,178 +1,111 @@
-"""
-CivicLens Backend — AI Multimodal Service (Phase 3)
-Uses Google Gemini (gemini-3.6-flash) for automated complaint categorization,
-severity assessment, municipal description generation, and spam/authenticity filtering.
-"""
+"""Classify uploaded civic photos with the local quantized CLIP ViT-B/32 encoder."""
 
-import base64
-import json
-import logging
-from typing import Any, Dict, Optional
+import asyncio
+from functools import lru_cache
+from io import BytesIO
+from urllib.parse import urlsplit
+
 import httpx
+import numpy as np
+import onnxruntime as ort
+from PIL import Image, ImageOps
 
 from config import get_settings
+from prepare_clip import ASSETS, prepare_model
 
-logger = logging.getLogger("civiclens.ai")
-
-GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
-GEMINI_MODELS = (
-    "gemini-3.1-flash-lite", "gemini-flash-lite-latest", "gemini-3.5-flash-lite",
-    "gemini-3-flash-preview", "gemini-3.6-flash", "gemini-3.5-flash",
-)
-# Also recognize the previous release's failure text when recovering existing reports.
+MODEL_NAME = "CLIP ViT-B/32"
+OUTAGE_NOTE = "Automatic classification is temporarily unavailable. Your report is saved for review."
 GEMINI_OUTAGE_NOTE = "Gemini was unavailable. Your report is saved for review."
 LEGACY_GEMINI_FAILURE = "Analysis encountered error: All Gemini models failed."
-
-
-class GeminiUnavailable(RuntimeError):
-    """Contains only operator-safe information, never response bodies or credentials."""
-
-SYSTEM_PROMPT = """You are CivicLens AI, an expert municipal civil engineering and public works inspection system.
-Analyze the provided photo of a citizen-reported issue along with any user notes.
-
-You must categorize and assess the complaint accurately for municipal dispatch in Patiala, Punjab.
-
-Allowed Categories (pick exactly one):
-- "pothole" : Road damage, craters, broken asphalt, sunken utility cuts
-- "garbage" : Overflowing dumpsters, roadside trash heaps, uncollected waste
-- "streetlight" : Non-functioning street lamp, broken light fixture, dangling wires
-- "water_leak" : Burst water pipe, pooling municipal water, overflowing sewage/drain
-- "other" : Park maintenance, fallen branches, signage issues, non-civic objects
-
-Allowed Severities (pick exactly one):
-- "low" : Minor cosmetic or localized issue with minimal public disruption
-- "medium" : Impairs normal usage or pedestrian/vehicular flow, moderate concern
-- "high" : Serious hazard to public safety, major traffic impediment, or immediate damage risk
-
-Output JSON format strictly with these exact keys:
-{
-  "category": "pothole | garbage | streetlight | water_leak | other",
-  "severity": "low | medium | high",
-  "confidence_score": <float between 0.0 and 1.0>,
-  "ai_description": "<concise 1-2 sentence formal municipal assessment summarizing the visible issue, defect type, and physical state>",
-  "hazard_assessment": "<brief note on public risk, e.g. accident risk, water contamination, or None>",
-  "is_civic_issue": <boolean: true if this is a legitimate public infrastructure or sanitation defect; false if the photo is unrelated (e.g. selfie, keyboard, indoor item, animal, spam)>
+MAX_BYTES = 12 * 1024 * 1024
+LABELS = {
+    "pothole": "road surface damage", "garbage": "uncollected waste",
+    "streetlight": "a streetlight issue", "water_leak": "a water or drainage leak",
+    "other": "another public infrastructure issue", "unrelated": "an unrelated scene",
 }
-"""
+SEVERITIES = ("low", "medium", "high")
+inference_slot = asyncio.Semaphore(1)
 
 
-async def analyze_complaint_image(
-    photo_url: str,
-    user_description: Optional[str] = None
-) -> Dict[str, Any]:
-    """
-    Downloads the complaint photo from Supabase and passes it to Gemini Flash
-    along with the user's description. Returns structured classification dictionary.
-    """
-    # 1. Fetch the image bytes
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        img_resp = await client.get(photo_url)
-        if img_resp.status_code != 200:
-            raise RuntimeError(f"Failed to fetch image from {photo_url}: HTTP {img_resp.status_code}")
-        img_bytes = img_resp.content
-        content_type = img_resp.headers.get("content-type", "image/jpeg").split(";")[0]
-
-    return await analyze_image_bytes(img_bytes, content_type, user_description)
+class ClassifierUnavailable(RuntimeError):
+    pass
 
 
-async def analyze_image_bytes(img_bytes: bytes, content_type: str, user_description: str | None = None) -> dict:
-    gemini_key = (get_settings().gemini_api_key or "").strip().strip('"').strip("'")
-    if not gemini_key:
-        raise GeminiUnavailable("The Gemini API key is missing on the server.")
-    img_b64 = base64.b64encode(img_bytes).decode("utf-8")
-
-    # 2. Build Gemini prompt
-    user_text = f"Citizen Description: {user_description}" if user_description else "No citizen description provided."
-    full_prompt = f"{SYSTEM_PROMPT}\n\nCitizen Submission Context:\n{user_text}\n\nProvide the required JSON assessment:"
-
-    payload = {
-        "contents": [
-            {
-                "parts": [
-                    {"text": full_prompt},
-                    {
-                        "inline_data": {
-                            "mime_type": content_type,
-                            "data": img_b64
-                        }
-                    }
-                ]
-            }
-        ],
-        "generationConfig": {
-            "response_mime_type": "application/json",
-            "temperature": 0.2
-        }
-    }
-
-    async with httpx.AsyncClient(timeout=25.0) as client:
-        for model in GEMINI_MODELS:
-            url = f"{GEMINI_MODELS_URL}/{model}:generateContent"
-            try:
-                resp = await client.post(url, headers={"x-goog-api-key": gemini_key}, json=payload)
-            except httpx.RequestError as exc:
-                raise GeminiUnavailable("Could not reach the Gemini API.") from exc
-
-            if resp.is_success:
-                resp_json = resp.json()
-                break
-
-            reason = resp.text.casefold()
-            logger.warning("Gemini model %s returned HTTP %s", model, resp.status_code)
-            if "location is not supported" in reason or "not available in your country" in reason:
-                raise GeminiUnavailable("Google rejected the deployment location for Gemini.")
-            if resp.status_code in (401, 403) or "api_key_invalid" in reason:
-                raise GeminiUnavailable("Google rejected the server's Gemini credentials or permissions.")
-
-            if resp.status_code == 400 and "unable to process input image" in reason:
-                return {
-                    "category": "other",
-                    "severity": "low",
-                    "confidence_score": 0.1,
-                    "ai_description": "The photo could not be decoded. Sent for manual review.",
-                    "hazard_assessment": "None",
-                    "is_civic_issue": False,
-                    "raw_response": {"error": "Unable to process input image"}
-                }
-            if resp.status_code not in (404, 429) and resp.status_code < 500:
-                raise RuntimeError(f"Gemini rejected the classification request (HTTP {resp.status_code}).")
-        else:
-            raise GeminiUnavailable(f"No configured Gemini model was available (last HTTP {resp.status_code}).")
-
-    # 4. Extract generated content
+@lru_cache(maxsize=1)
+def _load_model():
     try:
-        candidates = resp_json.get("candidates", [])
-        if not candidates:
-            raise ValueError("No candidates returned from Gemini.")
-        text_content = candidates[0]["content"]["parts"][0]["text"]
-        result = json.loads(text_content)
-    except (ValueError, KeyError, IndexError, TypeError) as exc:
-        raise RuntimeError("Gemini returned no usable assessment.") from exc
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 1
+        options.inter_op_num_threads = 1
+        options.enable_cpu_mem_arena = False
+        options.add_session_config_entry("session.disable_prepacking", "1")
+        with np.load(ASSETS / "labels.npz", allow_pickle=False) as labels:
+            vectors = {name: labels[name] for name in labels.files}
+        session = ort.InferenceSession(str(prepare_model()), options, providers=["CPUExecutionProvider"])
+        return session, vectors
+    except Exception as exc:
+        raise ClassifierUnavailable("The CLIP image encoder could not be loaded.") from exc
 
-    # Validate & normalize fields
-    valid_categories = {"pothole", "garbage", "streetlight", "water_leak", "other"}
-    valid_severities = {"low", "medium", "high"}
 
-    cat = str(result.get("category", "other")).lower()
-    if cat not in valid_categories:
-        cat = "other"
+def _pixels(raw):
+    with Image.open(BytesIO(raw)) as original:
+        if original.width * original.height > 64_000_000:
+            raise ValueError("Photo exceeds the supported resolution.")
+        # Decode large phone JPEGs at reduced resolution before allocating RGB buffers.
+        original.draft("RGB", (448, 448))
+        if original.width * original.height > 24_000_000:
+            raise ValueError("Photo exceeds the supported resolution.")
+        oriented = ImageOps.exif_transpose(original)
+        image = ImageOps.fit(oriented.convert("RGB"), (224, 224), method=Image.Resampling.BICUBIC)
+    pixels = np.asarray(image, dtype=np.float32) / 255
+    pixels -= np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32)
+    pixels /= np.array([0.26862954, 0.26130258, 0.27577711], dtype=np.float32)
+    return np.ascontiguousarray(pixels.transpose(2, 0, 1)[None])
 
-    sev = str(result.get("severity", "low")).lower()
-    if sev not in valid_severities:
-        sev = "low"
 
-    conf = float(result.get("confidence_score", 0.7))
-    conf = max(0.0, min(1.0, conf))
-
-    is_civic = bool(result.get("is_civic_issue", True))
-
+def _classify(raw):
+    pixels = _pixels(raw)
+    session, vectors = _load_model()
+    embedding = session.run(["image_embeds"], {"pixel_values": pixels})[0][0]
+    embedding /= np.linalg.norm(embedding)
+    # CLIP uses a learned logit scale near 100. Compare the best visual prompt per group.
+    logits = np.array([(vectors[name] @ embedding).max() for name in LABELS]) * 100
+    weights = np.exp(logits - logits.max())
+    best = int(logits.argmax())
+    label = tuple(LABELS)[best]
+    civic = label != "unrelated"
+    severity = None
+    if civic:
+        severity = SEVERITIES[int((vectors[f"severity_{label}"] @ embedding).argmax())]
+        description = f"{MODEL_NAME} matched this photo to {LABELS[label]}. Estimated priority: {severity}."
+    else:
+        description = f"{MODEL_NAME} found no clear civic issue in this photo. A ward officer will review it."
     return {
-        "model": model,
-        "category": cat,
-        "severity": sev,
-        "confidence_score": conf,
-        "ai_description": result.get("ai_description", "").strip(),
-        "hazard_assessment": result.get("hazard_assessment", "None"),
-        "is_civic_issue": is_civic,
-        "raw_response": result
+        "model": MODEL_NAME, "category": label if civic else "other", "severity": severity,
+        "confidence_score": float(weights[best] / weights.sum()),
+        "ai_description": description, "is_civic_issue": civic,
     }
+
+
+async def analyze_image_bytes(img_bytes: bytes, content_type: str, user_description: str | None = None):
+    if len(img_bytes) > MAX_BYTES:
+        raise ValueError("Photo exceeds the supported file size.")
+    async with inference_slot:
+        return await asyncio.to_thread(_classify, img_bytes)
+
+
+async def analyze_complaint_image(photo_url: str, user_description: str | None = None):
+    source, project = urlsplit(photo_url), urlsplit(get_settings().supabase_url)
+    if (source.scheme, source.netloc) != (project.scheme, project.netloc) or not source.path.startswith(
+        "/storage/v1/object/public/complaint-photos/"
+    ):
+        raise ValueError("The complaint photo is outside the project's storage bucket.")
+    async with inference_slot:
+        raw = bytearray()
+        async with httpx.AsyncClient(timeout=20) as client, client.stream("GET", photo_url) as response:
+            response.raise_for_status()
+            async for chunk in response.aiter_bytes():
+                if len(raw) + len(chunk) > MAX_BYTES:
+                    raise ValueError("Photo exceeds the supported file size.")
+                raw.extend(chunk)
+        return await asyncio.to_thread(_classify, raw)

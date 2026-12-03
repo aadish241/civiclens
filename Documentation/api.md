@@ -187,7 +187,7 @@ Retrieves full details for a single complaint, including multimodal AI assessmen
 ---
 
 #### `POST /api/complaints/{complaint_id}/classify`
-Triggers immediate on-demand execution of the Gemini multimodal vision classification and PostGIS routing pipeline on an existing complaint record. Used for testing, admin re-evaluation, or backfilling unprocessed tickets.
+An authenticated city admin can run CLIP photo classification and PostGIS routing on an existing submitted or unreviewed report. To test the deployed classifier without changing a report, use the dashboard's **Check classifier** button or send an authenticated `POST /api/admin/diagnostics/classifier`.
 
 - **HTTP Method**: `POST`
 - **Path**: `/api/complaints/{complaint_id}/classify`

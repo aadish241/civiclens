@@ -1,5 +1,7 @@
 # CivicLens — Comprehensive Coding Agent Handoff & Context Guide
 
+> **Classifier update** — The live code now uses quantized CLIP ViT-B/32 through ONNX Runtime. The Gemini descriptions below document the earlier implementation. See `backend/ai_service.py` for inference, `backend/prepare_clip.py` for model preparation, and `backend/clip_assets/` for the category and priority prompts.
+
 > **Purpose**: Complete architectural, codebase, database, workflow, and status reference so another coding agent can immediately understand **what CivicLens is**, **everything implemented so far**, **exact file/symbol locations**, **verified quirks/bugs**, and **everything still pending**, without needing to rediscover the codebase from scratch.
 >
 > **Last Verified Against Codebase**: Commit `2eaa80e` on `main` + complete Admin/Ward Officer Dashboard (`admin-dashboard/`), Duplicate & Burst Screening (`report_screening.py`, migrations `004`/`005`), Expo SDK 58 upgrades, `demo/thapar/`, and automated unit tests (`backend/tests/`).

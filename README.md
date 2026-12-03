@@ -7,7 +7,7 @@
 ## 📌 Overview
 CivicLens is an automated municipal complaint triage and civic governance platform. It bridges the gap between citizens reporting civic infrastructure defects (potholes, garbage overflows, non-functioning streetlights, water leaks) and municipal administration dispatch.
 
-By leveraging **Multimodal Vision AI (Google Gemini)** and **PostgreSQL PostGIS spatial geometry**, CivicLens categorizes complaints, evaluates severity, drafts formal engineering notes, filters out spam/non-civic photos, and routes tickets to the exact municipal ward and department in real time.
+CivicLens uses CLIP to categorize complaint photos and PostGIS to locate the responsible ward. The backend routes confident results to the municipal department and sends uncertain or unrelated photos to a ward officer for review.
 
 ---
 
@@ -20,14 +20,10 @@ By leveraging **Multimodal Vision AI (Google Gemini)** and **PostgreSQL PostGIS 
   - Direct-to-cloud upload to Supabase Cloud Storage (`< 1s` submission time).
   - Dynamic Home Screen with personalized greetings and live municipal status metrics.
 
-- **🧠 Multimodal AI Vision Engine**:
-  - Powered by Google Gemini Vision (`gemini-3.1-flash-lite`, `gemini-3.6-flash`, `gemini-3.5-flash`).
-  - Automatic categorization: `pothole`, `garbage`, `streetlight`, `water_leak`, `other`.
-  - Severity assessment: `low`, `medium`, `high`.
-  - Generates formal municipal engineering notes and public hazard assessments.
-  - Automatic non-civic/spam filtering (`is_civic_issue: false`).
-  - Prompt-injection guardrail explicitly ignoring text/signage in defect imagery.
-  - Multi-model fallback chain for 99.9% uptime against rate limits and 503 spikes.
+- **Photo classification**
+  - A quantized CLIP ViT-B/32 image encoder runs on the backend CPU. It compares each photo with precomputed descriptions for potholes, garbage, streetlights, water leaks, other civic defects, and unrelated scenes.
+  - The match score measures relative similarity among the candidate categories. Separate visual descriptions estimate initial priority within each civic category.
+  - Citizen notes and repair evidence remain available for officer review.
 
 - **🗺️ PostGIS Geospatial Ward Routing**:
   - Administrative boundary resolution using PostGIS polygon containment (`ST_Contains`).
@@ -77,7 +73,7 @@ By leveraging **Multimodal Vision AI (Google Gemini)** and **PostgreSQL PostGIS 
 ┌─────────────────────────────────┐
 │    Autonomous Backend Daemon    │
 │   (FastAPI / Python Asyncio)    │
-│   ├── Google Gemini Vision AI   │
+│   ├── CLIP ViT-B/32 on CPU      │
 │   └── PostGIS Spatial Routing   │
 └─────────────────────────────────┘
 ```
@@ -89,7 +85,7 @@ By leveraging **Multimodal Vision AI (Google Gemini)** and **PostgreSQL PostGIS 
 - **Mobile Client**: React Native, Expo SDK, React Navigation, Expo-Image-Picker, Expo-Location
 - **Backend API & Daemon**: Python 3.11, FastAPI, Uvicorn, Asyncio, HTTPX
 - **Database & GIS**: PostgreSQL 15, PostGIS extension, Supabase Auth & Storage
-- **AI & Vision**: Google Gemini 3 Flash multimodal vision models
+- **AI & Vision**: CLIP ViT-B/32 with ONNX Runtime
 - **Security**: PostgreSQL Row-Level Security (RLS) with `SECURITY DEFINER` helper functions
 
 ---
@@ -109,7 +105,7 @@ civiclens/
 │
 ├── backend/                # FastAPI Backend & Background Poller
 │   ├── main.py             # API server & autonomous complaint poller
-│   ├── ai_service.py       # Gemini multimodal vision analysis & fallback
+│   ├── ai_service.py       # CLIP photo classification
 │   ├── routing_service.py  # PostGIS ward lookup & SLA calculation
 │   ├── database.py         # Supabase admin client
 │   ├── config.py           # Configuration & settings management
@@ -147,12 +143,13 @@ civiclens/
 3. Install dependencies:
    ```bash
    pip install -r requirements.txt
+   python prepare_clip.py
    ```
 4. Configure environment variables:
    ```bash
    cp .env.example .env
    ```
-   Fill in your `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, and `GEMINI_API_KEY`.
+   Fill in your `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY`.
 5. Run the server:
    ```bash
    python main.py
@@ -194,15 +191,15 @@ The overview groups complaints by submission date in India Standard Time. SLA co
 The repository includes [`render.yaml`](render.yaml) to deploy **both** the FastAPI APIs (`/docs`, `/api/...`) and the mounted Admin/Officer Dashboard (`/admin/`) together on Render's free web tier (backed by cloud Supabase):
 
 1. Create a **New -> Blueprint** (or **Web Service**) on Render connected to this repository (keep **Root Directory** blank at repo root so `/admin` can mount `admin-dashboard/`).
-2. Confirm Build Command (`pip install --upgrade pip && pip install --prefer-binary -r backend/requirements.txt`) and Start Command (`cd backend && uvicorn main:app --host 0.0.0.0 --port $PORT`; `.python-version` pins Python `3.13` so wheels install without Rust compilation).
-3. Set the secret environment variables in Render (`SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `GEMINI_API_KEY`); `TRUST_PROXY_HEADERS=true` and `RATE_LIMIT_ENABLED=true` are preconfigured in `render.yaml`.
+2. Use the build and start commands in `render.yaml`. The build downloads and checksum-verifies the pinned CLIP image encoder. Services using an older build command can fetch the same file on first classification.
+3. Set `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY` in Render.
 4. Point `EXPO_PUBLIC_API_URL` in `civiclens-app/.env` to your `https://<service>.onrender.com` URL so mobile clients reach the hosted backend over HTTPS.
 
 ---
 
 ## 🔒 Security & Privacy
 
-- **Zero Secret Commits**: All sensitive keys (`SERVICE_ROLE_KEY`, `GEMINI_API_KEY`) are kept strictly inside untracked `.env` files.
+- **Server credentials**: Keep the Supabase service role key in backend environment variables.
 - **Row-Level Security (RLS)**: Enforced across PostgreSQL tables.
 - **Recursion-Free Admin Checks**: Uses a `SECURITY DEFINER` function `is_admin()` to avoid RLS circular evaluation.
 - **Immutable Audit Trail**: Append-only log for every state transition and system action.

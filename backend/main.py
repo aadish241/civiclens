@@ -41,7 +41,8 @@ from rate_limiter import (
 from config import get_settings
 from database import supabase_admin
 from ai_service import (
-    GEMINI_OUTAGE_NOTE, LEGACY_GEMINI_FAILURE, GeminiUnavailable, analyze_complaint_image, analyze_image_bytes,
+    GEMINI_OUTAGE_NOTE, LEGACY_GEMINI_FAILURE, OUTAGE_NOTE,
+    ClassifierUnavailable, analyze_complaint_image, analyze_image_bytes,
 )
 from routing_service import route_and_assign_complaint
 from sla_scheduler import (
@@ -79,7 +80,7 @@ async def run_complaint_pipeline(
 ) -> dict:
     """
     Background worker task:
-    1. Calls Gemini 3.6 Flash to classify photo and assess severity.
+    1. Runs CLIP locally to categorize the photo and estimate initial priority.
     2. Runs PostGIS boundary and SLA routing logic.
     3. Updates the complaint record and audit trail.
     """
@@ -94,7 +95,8 @@ async def run_complaint_pipeline(
         )
 
         # 2. Geospatial Ward, Dept, Official & SLA routing
-        routing_result = await route_and_assign_complaint(
+        routing_result = await asyncio.to_thread(
+            route_and_assign_complaint,
             complaint_id=complaint_id,
             ai_result=ai_result,
             latitude=latitude,
@@ -103,14 +105,14 @@ async def run_complaint_pipeline(
         return routing_result
 
     except Exception as e:
-        outage = isinstance(e, GeminiUnavailable)
+        outage = isinstance(e, ClassifierUnavailable)
         reason = str(e) if outage else "The complaint processing step failed."
         logger.warning("Complaint %s processing failed (%s): %s", complaint_id, type(e).__name__, reason)
         try:
             failure = {
                 "status": "Low-Confidence", "category": "other",
                 "severity": None, "confidence_score": None,
-                "ai_description": GEMINI_OUTAGE_NOTE if outage else "Automatic assessment could not be completed. Your report is saved for review.",
+                "ai_description": OUTAGE_NOTE if outage else "Automatic assessment could not be completed. Your report is saved for review.",
             }
             if latitude is not None and longitude is not None:
                 try:
@@ -129,34 +131,34 @@ async def run_complaint_pipeline(
 
 
 def requeue_provider_failure():
-    """Retry one saved provider failure per interval. Never reopen a reviewed ticket."""
+    """Recover stale claims and saved classifier outages without reopening reviewed tickets."""
     cutoff = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
     records = (supabase_admin.table("complaints").select("id,status,updated_at,ai_description")
                .in_("status", ["Low-Confidence", "Processing"]).lt("updated_at", cutoff)
-               .or_(f'ai_description.eq."{GEMINI_OUTAGE_NOTE}",ai_description.like."{LEGACY_GEMINI_FAILURE}%"')
-               .order("updated_at").limit(1).execute()).data
+               .or_(f'and(status.eq.Processing,category.eq.pending),ai_description.eq."{OUTAGE_NOTE}",'
+                    f'ai_description.eq."{GEMINI_OUTAGE_NOTE}",ai_description.like."{LEGACY_GEMINI_FAILURE}%"')
+               .order("updated_at").limit(5).execute()).data
     for item in records:
         (supabase_admin.table("complaints").update({"category": "pending", "status": "Submitted"})
-         .eq("id", item["id"]).eq("status", item["status"]).eq("updated_at", item["updated_at"])
-         .eq("ai_description", item["ai_description"]).execute())
+         .eq("id", item["id"]).eq("status", item["status"]).eq("updated_at", item["updated_at"]).execute())
 
 
 async def poll_unprocessed_complaints():
     """
     Autonomous background poller: watches Supabase for complaints in 'Submitted' status
     with 'pending' category. This immediately catches complaints submitted directly from
-    mobile devices via Supabase cloud storage/database, classifying them in 2-4 seconds.
+    mobile devices via Supabase cloud storage/database.
     """
     logger.info("Autonomous AI complaint worker started — watching Supabase for pending submissions...")
     next_recovery = 0
     while True:
         try:
             if time.monotonic() >= next_recovery:
-                next_recovery = time.monotonic() + 900
+                next_recovery = time.monotonic() + 60
                 try:
                     await asyncio.to_thread(requeue_provider_failure)
                 except Exception:
-                    logger.warning("Could not check for saved Gemini failures")
+                    logger.warning("Could not check for interrupted classifications")
             res = (
                 supabase_admin.table("complaints")
                 .select("id, photo_url, description, latitude, longitude")
@@ -179,15 +181,13 @@ async def poll_unprocessed_complaints():
                 if not claimed.data:
                     continue
 
-                # Process asynchronously in background
-                asyncio.create_task(
-                    run_complaint_pipeline(
-                        complaint_id=cid,
-                        photo_url=purl,
-                        user_description=item.get("description"),
-                        latitude=item.get("latitude"),
-                        longitude=item.get("longitude"),
-                    )
+                # Claim the next photo only once this one has finished on the free instance.
+                await run_complaint_pipeline(
+                    complaint_id=cid,
+                    photo_url=purl,
+                    user_description=item.get("description"),
+                    latitude=item.get("latitude"),
+                    longitude=item.get("longitude"),
                 )
         except Exception as err:
             logger.error(f"[Auto-Worker] Polling error: {err}")
@@ -267,19 +267,18 @@ async def health_check():
     return HealthResponse()
 
 
-@app.post("/api/admin/diagnostics/gemini", dependencies=[Depends(limit_staff_ip)])
-async def check_gemini(request: Request, response: Response, admin=Depends(active_admin)):
-    """Check Gemini from this server with the bundled demo photo, without creating a complaint."""
+@app.post("/api/admin/diagnostics/gemini", include_in_schema=False, dependencies=[Depends(limit_staff_ip)])
+@app.post("/api/admin/diagnostics/classifier", dependencies=[Depends(limit_staff_ip)])
+async def check_classifier(request: Request, response: Response, admin=Depends(active_admin)):
+    """Classify a bundled photo on this server without creating a complaint."""
     limit_ai_trigger(request, response, admin["id"])
     photo = Path(__file__).resolve().parents[1] / "demo" / "thapar" / "pothole.jpg"
     try:
         result = await analyze_image_bytes(photo.read_bytes(), "image/jpeg")
-    except GeminiUnavailable as exc:
+    except ClassifierUnavailable as exc:
         raise HTTPException(503, str(exc)) from exc
     except (RuntimeError, OSError, ValueError) as exc:
-        raise HTTPException(502, "The demo image did not receive a usable Gemini assessment.") from exc
-    if "model" not in result:
-        raise HTTPException(502, "Gemini could not assess the demo photo.")
+        raise HTTPException(502, "The demo image did not receive a usable classification.") from exc
     return {key: result[key] for key in ("model", "category", "confidence_score")}
 
 
@@ -594,7 +593,7 @@ async def get_complaint_detail(complaint_id: str):
     "/api/complaints/{complaint_id}/classify",
     tags=["Complaints"],
     summary="Trigger or re-run AI classification and routing on an existing complaint",
-    responses={503: {"description": "Gemini unavailable. The saved report can be retried."}},
+    responses={503: {"description": "Classifier unavailable. The saved report can be retried."}},
     dependencies=[Depends(limit_staff_ip)],
 )
 async def classify_complaint_endpoint(
@@ -605,7 +604,7 @@ async def classify_complaint_endpoint(
 ):
     limit_ai_trigger(request, response, admin["id"])
     """
-    On-demand trigger to classify an existing complaint with Gemini and route it.
+    On-demand trigger to classify an existing complaint with CLIP and route it.
     Useful for testing, backfilling, or admin re-evaluation.
     """
     res = (
