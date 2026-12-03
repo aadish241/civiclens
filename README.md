@@ -7,7 +7,7 @@
 ## 📌 Overview
 CivicLens is an automated municipal complaint triage and civic governance platform. It bridges the gap between citizens reporting civic infrastructure defects (potholes, garbage overflows, non-functioning streetlights, water leaks) and municipal administration dispatch.
 
-CivicLens uses CLIP to categorize complaint photos and PostGIS to locate the responsible ward. The backend routes confident results to the municipal department and sends uncertain or unrelated photos to a ward officer for review.
+CivicLens assesses complaint photos and uses PostGIS to locate the responsible ward. The backend routes confident results to the municipal department and sends uncertain or unrelated photos to a ward officer for review.
 
 ---
 
@@ -21,8 +21,8 @@ CivicLens uses CLIP to categorize complaint photos and PostGIS to locate the res
   - Dynamic Home Screen with personalized greetings and live municipal status metrics.
 
 - **Photo classification**
-  - A quantized CLIP ViT-B/32 image encoder runs on the backend CPU. It compares each photo with precomputed descriptions for potholes, garbage, streetlights, water leaks, other civic defects, and unrelated scenes.
-  - The match score measures relative similarity among the candidate categories. Separate visual descriptions estimate initial priority within each civic category.
+  - Set `GROQ_API_KEY` on the backend to enable Qwen vision on Groq. The service sends a resized photo and the citizen note. It returns a photo-specific description, potential hazard, category, severity, confidence and civic relevance in one request.
+  - Before a key is configured, local CLIP categorizes images and produces a templated summary. If a configured vision provider fails, the report is saved for review and retry.
   - Citizen notes and repair evidence remain available for officer review.
 
 - **🗺️ PostGIS Geospatial Ward Routing**:
@@ -73,7 +73,7 @@ CivicLens uses CLIP to categorize complaint photos and PostGIS to locate the res
 ┌─────────────────────────────────┐
 │    Autonomous Backend Daemon    │
 │   (FastAPI / Python Asyncio)    │
-│   ├── CLIP ViT-B/32 on CPU      │
+│   ├── Photo assessment          │
 │   └── PostGIS Spatial Routing   │
 └─────────────────────────────────┘
 ```
@@ -85,7 +85,7 @@ CivicLens uses CLIP to categorize complaint photos and PostGIS to locate the res
 - **Mobile Client**: React Native, Expo SDK, React Navigation, Expo-Image-Picker, Expo-Location
 - **Backend API & Daemon**: Python 3.11, FastAPI, Uvicorn, Asyncio, HTTPX
 - **Database & GIS**: PostgreSQL 15, PostGIS extension, Supabase Auth & Storage
-- **AI & Vision**: CLIP ViT-B/32 with ONNX Runtime
+- **AI & Vision**: Qwen vision on Groq, or local CLIP on installations without a Groq key
 - **Security**: PostgreSQL Row-Level Security (RLS) with `SECURITY DEFINER` helper functions
 
 ---
@@ -105,7 +105,7 @@ civiclens/
 │
 ├── backend/                # FastAPI Backend & Background Poller
 │   ├── main.py             # API server & autonomous complaint poller
-│   ├── ai_service.py       # CLIP photo classification
+│   ├── ai_service.py       # Photo assessment and classification
 │   ├── routing_service.py  # PostGIS ward lookup & SLA calculation
 │   ├── database.py         # Supabase admin client
 │   ├── config.py           # Configuration & settings management

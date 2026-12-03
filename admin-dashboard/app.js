@@ -343,7 +343,7 @@ content.addEventListener('click', (ev) => {
     target.textContent = 'Checking classifier…';
     api('diagnostics/classifier', 'POST').then(result => {
       if (session() && data?.role === 'admin') showDialog('Classifier check',
-        `<p>The server classified the demo pothole photo as <strong>${esc(category(result.category))}</strong> using ${esc(result.model)}.</p>`);
+        `<p>The server classified the demo pothole photo as <strong>${esc(category(result.category))}</strong> using ${esc(result.model)}.</p><p>${esc(result.ai_description || '')}</p>`);
     }).catch(err => {
       if (session() && data?.role === 'admin') showDialog('Classifier check', `<p class="error">${esc(err.message)}</p>`);
     }).finally(() => { target.disabled = false; target.textContent = 'Check classifier'; });

@@ -1,6 +1,6 @@
 # CivicLens — Comprehensive Coding Agent Handoff & Context Guide
 
-> **Classifier update** — The live code now uses quantized CLIP ViT-B/32 through ONNX Runtime. The Gemini descriptions below document the earlier implementation. See `backend/ai_service.py` for inference, `backend/prepare_clip.py` for model preparation, and `backend/clip_assets/` for the category and priority prompts.
+> **Classifier update** — A backend `GROQ_API_KEY` enables photo-specific assessments with Qwen vision. Installations without the key run local CLIP ViT-B/32. See `backend/ai_service.py` for inference. The Gemini descriptions below document the earlier implementation.
 
 > **Purpose**: Complete architectural, codebase, database, workflow, and status reference so another coding agent can immediately understand **what CivicLens is**, **everything implemented so far**, **exact file/symbol locations**, **verified quirks/bugs**, and **everything still pending**, without needing to rediscover the codebase from scratch.
 >

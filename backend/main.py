@@ -80,7 +80,7 @@ async def run_complaint_pipeline(
 ) -> dict:
     """
     Background worker task:
-    1. Runs CLIP locally to categorize the photo and estimate initial priority.
+    1. Assesses the photo and citizen note with the configured vision model.
     2. Runs PostGIS boundary and SLA routing logic.
     3. Updates the complaint record and audit trail.
     """
@@ -279,7 +279,7 @@ async def check_classifier(request: Request, response: Response, admin=Depends(a
         raise HTTPException(503, str(exc)) from exc
     except (RuntimeError, OSError, ValueError) as exc:
         raise HTTPException(502, "The demo image did not receive a usable classification.") from exc
-    return {key: result[key] for key in ("model", "category", "confidence_score")}
+    return {key: result[key] for key in ("model", "category", "severity", "confidence_score", "ai_description")}
 
 
 # ---------------------------------------------------------------------------
@@ -604,7 +604,7 @@ async def classify_complaint_endpoint(
 ):
     limit_ai_trigger(request, response, admin["id"])
     """
-    On-demand trigger to classify an existing complaint with CLIP and route it.
+    On-demand trigger to assess an existing complaint and route it.
     Useful for testing, backfilling, or admin re-evaluation.
     """
     res = (

@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import json
 from pathlib import Path
 import sys
 from unittest.mock import MagicMock
@@ -7,6 +9,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from PIL import UnidentifiedImageError
+from pydantic import SecretStr
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ai_service
@@ -14,6 +17,54 @@ import main
 import routing_service
 
 DEMO = Path(__file__).resolve().parents[2] / "demo" / "thapar"
+
+
+@pytest.fixture(autouse=True)
+def offline_default(monkeypatch):
+    monkeypatch.setattr(ai_service.get_settings(), "groq_api_key", None)
+
+
+@pytest.mark.parametrize("outcome", ["pothole", "unrelated", "malformed", "rate_limited"])
+def test_hosted_assessment_uses_photo_and_note(monkeypatch, outcome):
+    monkeypatch.setattr(ai_service.get_settings(), "groq_api_key", SecretStr("offline-test"))
+    url = f"{ai_service.get_settings().supabase_url}/storage/v1/object/public/complaint-photos/test.jpg"
+    calls = []
+    def handle(request):
+        calls.append(request.method)
+        if request.method == "GET":
+            assert str(request.url) == url and "authorization" not in request.headers
+            return httpx.Response(200, content=(DEMO / "pothole.jpg").read_bytes())
+        assert str(request.url) == "https://api.groq.com/openai/v1/chat/completions"
+        assert request.headers["authorization"] == "Bearer offline-test"
+        body = json.loads(request.content)
+        assert body["model"] == ai_service.VISION_MODEL and body["response_format"]["type"] == "json_object"
+        parts = body["messages"][-1]["content"]
+        assert "near crossing" in parts[0]["text"]
+        assert base64.b64decode(parts[1]["image_url"]["url"].split(",")[1]).startswith(b"\xff\xd8")
+        if outcome == "rate_limited":
+            return httpx.Response(429)
+        answer = {"category": "pothole", "severity": "medium", "confidence_score": 0.81,
+                  "is_civic_issue": outcome != "unrelated", "ai_description": "Asphalt has broken away around a shallow depression.",
+                  "hazard_assessment": "The uneven edge could trip pedestrians."}
+        if outcome == "malformed":
+            answer["confidence_score"] = 7
+        return httpx.Response(200, json={"choices":[{"message":{"content":json.dumps(answer)}}]})
+    client = httpx.AsyncClient
+    monkeypatch.setattr(ai_service.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(handle), **kw))
+    assess = ai_service.analyze_complaint_image(url, "near crossing")
+    if outcome in {"malformed", "rate_limited"}:
+        with pytest.raises(ai_service.ClassifierUnavailable):
+            asyncio.run(assess)
+    else:
+        result = asyncio.run(assess)
+        assert result["model"] == ai_service.VISION_MODEL
+        assert result["ai_description"].startswith("AI Classifier: Asphalt has broken away")
+        if outcome == "pothole":
+            assert result["category"] == outcome and result["severity"] == "medium"
+            assert "trip pedestrians" in result["ai_description"]
+        else:
+            assert result["category"] == "other" and result["severity"] is None and not result["is_civic_issue"]
+    assert calls == ["GET", "POST"]
 
 
 @pytest.mark.parametrize(("filename", "category"), [

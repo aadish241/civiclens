@@ -187,7 +187,7 @@ Retrieves full details for a single complaint, including multimodal AI assessmen
 ---
 
 #### `POST /api/complaints/{complaint_id}/classify`
-An authenticated city admin can run CLIP photo classification and PostGIS routing on an existing submitted or unreviewed report. To test the deployed classifier without changing a report, use the dashboard's **Check classifier** button or send an authenticated `POST /api/admin/diagnostics/classifier`.
+An authenticated city admin can run photo assessment and PostGIS routing on an existing submitted or unreviewed report. To see the active model and its assessment without changing a report, use the dashboard's **Check classifier** button or send an authenticated `POST /api/admin/diagnostics/classifier`.
 
 - **HTTP Method**: `POST`
 - **Path**: `/api/complaints/{complaint_id}/classify`

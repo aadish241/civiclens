@@ -17,6 +17,7 @@ class Settings(BaseSettings):
 
     # Accepted for compatibility with existing backend .env files.
     gemini_api_key: str = ""
+    groq_api_key: SecretStr | None = None
 
     # Server
     host: str = "0.0.0.0"
