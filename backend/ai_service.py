@@ -2,6 +2,8 @@
 
 import asyncio
 import base64
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from functools import lru_cache
 from io import BytesIO
 from urllib.parse import urlsplit
@@ -75,6 +77,18 @@ def _vision_image(raw):
     return "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
+def _retry_delay(response):
+    value = response.headers.get("retry-after", "20")
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            seconds = (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds()
+        except (ValueError, TypeError, OverflowError):
+            seconds = 20
+    return max(0, seconds) + 1
+
+
 async def _assess(raw, note):
     key = get_settings().groq_api_key
     if not key or not key.get_secret_value().strip():
@@ -93,9 +107,16 @@ async def _assess(raw, note):
     }
     try:
         async with httpx.AsyncClient(timeout=35) as client:
-            response = await client.post("https://api.groq.com/openai/v1/chat/completions",
-                                         headers={"Authorization": "Bearer " + key.get_secret_value().strip()},
-                                         json=payload)
+            headers = {"Authorization": "Bearer " + key.get_secret_value().strip()}
+            for attempt in range(2):
+                response = await client.post("https://api.groq.com/openai/v1/chat/completions",
+                                             headers=headers, json=payload)
+                if response.status_code != 429 or attempt:
+                    break
+                delay = _retry_delay(response)
+                if delay > 65:
+                    break  # The worker can retry the saved report after a longer outage.
+                await asyncio.sleep(delay)
             response.raise_for_status()
         content = response.json()["choices"][0]["message"]["content"]
         assessment = VisionAssessment.model_validate_json(content)

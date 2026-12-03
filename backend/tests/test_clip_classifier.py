@@ -24,7 +24,7 @@ def offline_default(monkeypatch):
     monkeypatch.setattr(ai_service.get_settings(), "groq_api_key", None)
 
 
-@pytest.mark.parametrize("outcome", ["pothole", "unrelated", "malformed", "rate_limited"])
+@pytest.mark.parametrize("outcome", ["pothole", "unrelated", "malformed", "rate_limited", "short_limit"])
 def test_hosted_assessment_uses_photo_and_note(monkeypatch, outcome):
     monkeypatch.setattr(ai_service.get_settings(), "groq_api_key", SecretStr("offline-test"))
     url = f"{ai_service.get_settings().supabase_url}/storage/v1/object/public/complaint-photos/test.jpg"
@@ -42,7 +42,9 @@ def test_hosted_assessment_uses_photo_and_note(monkeypatch, outcome):
         assert "near crossing" in parts[0]["text"]
         assert base64.b64decode(parts[1]["image_url"]["url"].split(",")[1]).startswith(b"\xff\xd8")
         if outcome == "rate_limited":
-            return httpx.Response(429)
+            return httpx.Response(429, headers={"retry-after": "300"})
+        if outcome == "short_limit" and calls.count("POST") == 1:
+            return httpx.Response(429, headers={"retry-after": "0"})
         answer = {"category": "pothole", "severity": "medium", "confidence_score": 0.81,
                   "is_civic_issue": outcome != "unrelated", "ai_description": "Asphalt has broken away around a shallow depression.",
                   "hazard_assessment": "The uneven edge could trip pedestrians."}
@@ -59,12 +61,12 @@ def test_hosted_assessment_uses_photo_and_note(monkeypatch, outcome):
         result = asyncio.run(assess)
         assert result["model"] == ai_service.VISION_MODEL
         assert result["ai_description"].startswith("AI Classifier: Asphalt has broken away")
-        if outcome == "pothole":
-            assert result["category"] == outcome and result["severity"] == "medium"
+        if outcome in {"pothole", "short_limit"}:
+            assert result["category"] == "pothole" and result["severity"] == "medium"
             assert "trip pedestrians" in result["ai_description"]
         else:
             assert result["category"] == "other" and result["severity"] is None and not result["is_civic_issue"]
-    assert calls == ["GET", "POST"]
+    assert calls == (["GET", "POST", "POST"] if outcome == "short_limit" else ["GET", "POST"])
 
 
 @pytest.mark.parametrize(("filename", "category"), [
