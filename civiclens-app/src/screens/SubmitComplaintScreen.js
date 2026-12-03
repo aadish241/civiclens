@@ -19,7 +19,6 @@ import * as FileSystem from 'expo-file-system/legacy';
 import * as Location from 'expo-location';
 import { decode } from 'base64-arraybuffer';
 import { supabase } from '../lib/supabase';
-import { submitComplaintToBackend } from '../lib/api';
 import { Colors, Shadows, Radius, FontSize, Spacing } from '../constants/design';
 
 // Default Patiala / Thapar University Campus coordinates for testing
@@ -115,6 +114,15 @@ export default function SubmitComplaintScreen({ navigation }) {
 
     setSubmitting(true);
     try {
+      const { data: { user }, error: authError } = await supabase.auth.getUser();
+      if (authError && authError.status !== 401 && authError.status !== 403 && authError.name !== 'AuthSessionMissingError') {
+        throw authError;
+      }
+      if (!user || authError) {
+        Alert.alert('Sign in required', 'Please sign in again to submit your report.');
+        return;
+      }
+
       // Direct high-speed upload to Supabase cloud storage (< 1s)
       const base64 = await FileSystem.readAsStringAsync(photo.uri, {
         encoding: FileSystem.EncodingType.Base64,
@@ -134,6 +142,7 @@ export default function SubmitComplaintScreen({ navigation }) {
       const { data: dbData, error: insertError } = await supabase
         .from('complaints')
         .insert({
+          user_id: user.id,
           description: description?.trim() || null,
           category: 'pending',
           status: 'Submitted',
@@ -144,21 +153,12 @@ export default function SubmitComplaintScreen({ navigation }) {
         .select()
         .single();
 
+      if (insertError?.code === '42501') {
+        Alert.alert('Report permission denied', 'Your sign-in was verified, but the database rejected the report (42501).');
+        return;
+      }
       if (insertError) throw insertError;
       const complaintId = dbData.id;
-
-      // Insert initial audit trail log
-      try {
-        await supabase.table('audit_logs').insert({
-          complaint_id: complaintId,
-          action: 'complaint_submitted',
-          new_value: 'Submitted',
-          actor_role: 'citizen',
-          notes: 'Complaint submitted by citizen via mobile app.',
-        });
-      } catch (auditErr) {
-        console.warn('Initial audit log notice:', auditErr);
-      }
 
       // Transition immediately to status screen (under 1.5s total)
       navigation.navigate('ComplaintDetail', { complaintId });
@@ -360,7 +360,7 @@ const styles = StyleSheet.create({
 
   // Photo Box
   captureButton: {
-    backgroundColor: Colors.cardBg,
+    backgroundColor: Colors.card,
     borderRadius: Radius.lg,
     borderWidth: 2,
     borderColor: Colors.border,
@@ -387,7 +387,7 @@ const styles = StyleSheet.create({
   previewWrapper: {
     borderRadius: Radius.lg,
     overflow: 'hidden',
-    backgroundColor: Colors.cardBg,
+    backgroundColor: Colors.card,
     ...Shadows.md,
   },
   preview: {
@@ -412,7 +412,7 @@ const styles = StyleSheet.create({
 
   // Location Card
   locationCard: {
-    backgroundColor: Colors.cardBg,
+    backgroundColor: Colors.card,
     borderRadius: Radius.lg,
     padding: Spacing.md,
     borderWidth: 1,
@@ -466,7 +466,7 @@ const styles = StyleSheet.create({
 
   // Input
   input: {
-    backgroundColor: Colors.cardBg,
+    backgroundColor: Colors.card,
     borderRadius: Radius.lg,
     borderWidth: 1,
     borderColor: Colors.border,

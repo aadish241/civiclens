@@ -55,7 +55,7 @@ export default function HomeScreen({ navigation }) {
       // Get last complaint
       const { data: complaints } = await supabase
         .from('complaints')
-        .select('id, category, status, photo_url, ai_description, created_at')
+        .select('id, category, status, field_worker, photo_url, ai_description, created_at')
         .eq('user_id', userId)
         .order('created_at', { ascending: false })
         .limit(1);
@@ -169,6 +169,12 @@ export default function HomeScreen({ navigation }) {
                 </Text>
                 <Text style={styles.metaDot}>•</Text>
                 <Text style={styles.metaText}>{timeAgo(lastComplaint.created_at)}</Text>
+                {lastComplaint.field_worker && (
+                  <>
+                    <Text style={styles.metaDot}>•</Text>
+                    <Text style={styles.metaText}>👷 {lastComplaint.field_worker}</Text>
+                  </>
+                )}
               </View>
 
               <Text style={styles.tapHint}>Tap to view full details →</Text>

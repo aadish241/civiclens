@@ -59,9 +59,11 @@ async def check_and_escalate_sla_breaches() -> int:
 
             try:
                 # 1. Update complaint status to Escalated
-                supabase_admin.table("complaints").update({
-                    "status": "Escalated",
-                }).eq("id", cid).execute()
+                changed = supabase_admin.table("complaints").update({
+                    "status": "Escalated", "escalated_at": now_iso,
+                }).eq("id", cid).eq("status", old_status).lt("sla_deadline", now_iso).execute()
+                if not changed.data:
+                    continue
 
                 # 2. Compute how late the complaint is
                 deadline = datetime.fromisoformat(complaint["sla_deadline"].replace("Z", "+00:00"))
@@ -133,10 +135,12 @@ async def check_and_autoclose_resolved_complaints(days_threshold: int = 7) -> in
                 try:
                     now_iso = datetime.now(timezone.utc).isoformat()
                     # 1. Update status to Closed
-                    supabase_admin.table("complaints").update({
+                    changed = supabase_admin.table("complaints").update({
                         "status": "Closed",
                         "closed_at": now_iso,
-                    }).eq("id", cid).execute()
+                    }).eq("id", cid).eq("status", "Resolved").eq("resolved_at" if complaint["resolved_at"] else "updated_at", ts_str).execute()
+                    if not changed.data:
+                        continue
 
                     # 2. Add audit log
                     audit_entry = {

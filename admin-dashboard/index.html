@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#2563EB" />
+    <title>City overview · CivicLens</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="./dashboard.css" />
+    <script src="./app.js" type="module"></script>
+  </head>
+  <body>
+    <a class="skip" href="#content">Skip to content</a>
+    <aside class="sidebar">
+      <a class="brand" href="#overview" aria-label="CivicLens overview"
+        ><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>CivicLens</a
+      >
+      <div class="city"><span>Municipal administration</span><strong>Patiala, Punjab</strong></div>
+      <nav aria-label="Administration" id="nav"></nav>
+      <div class="identity">
+        <span class="avatar" id="initials">CL</span>
+        <div><strong id="identity">Administration</strong><small id="access">Signed out</small></div>
+      </div>
+    </aside>
+    <div class="workspace">
+      <header class="top">
+        <span
+          ><strong>Workspace</strong><span class="divider">/</span
+          ><span id="crumb">Overview</span></span
+        ><div class="actions"><span id="updated"></span><button id="refresh" class="quiet" hidden>Refresh</button><button id="session" class="quiet" hidden>Sign out</button></div>
+      </header>
+      <main id="content" tabindex="-1"></main>
+    </div>
+    <dialog id="modal"><div id="modal-content"></div></dialog>
+    <div id="notice" role="status" aria-live="polite"></div>
+  </body>
+</html>

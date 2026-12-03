@@ -419,7 +419,7 @@ const styles = StyleSheet.create({
     fontSize: FontSize.base,
   },
   cancelText: {
-    color: Colors.error || '#ef4444',
+    color: Colors.danger || '#ef4444',
     fontWeight: '600',
     fontSize: FontSize.base,
   },

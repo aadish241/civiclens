@@ -24,6 +24,20 @@ The backend runs on **FastAPI** (`http://<host>:8000`), serving RESTful endpoint
 | `POST` | `/api/sla/auto-close` | SLA / Automation | No (Admin/Dev) | Manually trigger auto-close check for 7-day stale resolved tickets |
 | `GET` | `/api/complaints/heatmap` | Public / Geospatial | No | Anonymized geospatial points for map rendering (DPDP compliant) |
 
+### Rate Limiting & Abuse Protection (`backend/rate_limiter.py`)
+
+FastAPI enforces an in-memory sliding-window rate limiter (`SlidingWindowRateLimiter`, configurable in `backend/config.py` via `RATE_LIMIT_*` env vars):
+
+| Scope | Endpoints | Default Limit | Keys |
+|---|---|---|---|
+| Complaint submission | `POST /api/complaints` | `8` / 10 min per actor, `25` / 10 min per IP | IP, authenticated `user_id`, and `X-Device-Fingerprint` (or `device_fingerprint` form field) |
+| AI classification trigger | `POST /api/complaints/{complaint_id}/classify` | `10` / min | IP and admin `actor_id` (plus staff limiter) |
+| Citizen actions | `POST /api/complaints/{complaint_id}/confirm`, `/dispute` | `20` / min | IP and authenticated `user_id` |
+| Staff / Admin / Officer | `/api/admin/*`, `/api/admin/officer/*`, `/resolve`, `/sla/*` | `60` / min | IP and staff `actor_id` |
+| Read routes | `GET /api/complaints`, `/heatmap`, `/{complaint_id}`, `/api/admin/auth-config` | `120` / min | IP and route template (`_route_key`) |
+
+Responses include `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` headers (exposed via CORS). Exceeded limits return `429 Too Many Requests` with `Retry-After` and JSON `{"detail": "Too many requests. Please try again in <N> seconds."}`. Direct Supabase PostgREST writes from mobile clients do not pass through FastAPI.
+
 ---
 
 ### 1.1 System Endpoints

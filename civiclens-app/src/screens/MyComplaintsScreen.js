@@ -44,7 +44,7 @@ export default function MyComplaintsScreen({ navigation }) {
 
     const { data, error } = await supabase
       .from('complaints')
-      .select('id, description, category, severity, status, photo_url, created_at')
+      .select('id, description, category, severity, status, field_worker, photo_url, created_at')
       .eq('user_id', userId)
       .order('created_at', { ascending: false });
 
@@ -137,6 +137,13 @@ export default function MyComplaintsScreen({ navigation }) {
                 </Text>
               </View>
             )}
+            {item.field_worker && (
+              <View style={styles.workerChip}>
+                <Text style={styles.workerChipText} numberOfLines={1}>
+                  👷 {item.field_worker}
+                </Text>
+              </View>
+            )}
           </View>
         </View>
 
@@ -180,7 +187,7 @@ export default function MyComplaintsScreen({ navigation }) {
             </Text>
             <TouchableOpacity
               style={styles.emptyButton}
-              onPress={() => navigation.navigate('Submit')}
+              onPress={() => navigation.navigate('SubmitTab')}
             >
               <Text style={styles.emptyButtonText}>Report an Issue</Text>
             </TouchableOpacity>
@@ -256,8 +263,21 @@ const styles = StyleSheet.create({
   },
   badgeRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     gap: Spacing.xs,
+  },
+  workerChip: {
+    backgroundColor: Colors.primaryGhost,
+    paddingHorizontal: Spacing.sm,
+    paddingVertical: 2,
+    borderRadius: Radius.full,
+    maxWidth: 140,
+  },
+  workerChipText: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: Colors.primaryDark,
   },
   statusBadge: {
     flexDirection: 'row',

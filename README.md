@@ -178,6 +178,26 @@ civiclens/
    ```
 5. Scan the QR code with **Expo Go** (Android / iOS).
 
+### 4. City Admin & Ward Officer Dashboard
+
+With FastAPI running, open [the municipal dashboard](http://localhost:8000/admin/) and sign in with a Supabase email and password. Staff accounts must have a matching row in `officials` (`role = 'admin'` or `'official'`, `is_active = true`). Area officers assigned to wards via `wards.area_officer_id` receive a ward-scoped **Ward work queue** and **Classification review** queue (`Low-Confidence`), and must upload a repair proof photo + notes before resolving tickets (`In Progress` / `Escalated` → `Resolved`).
+
+Apply incremental migrations in the Supabase SQL Editor in order:
+1. `backend/migrations/003_complaint_upvotes.sql` (upvotes + trigger sync)
+2. `backend/migrations/004_admin_review.sql` (admin cluster moderation RPC, suspension guards, user profile creation policy)
+3. `backend/migrations/005_ward_workflow_screening.sql` (ward area officer ownership, `officer_ticket_action` RPC, 64-bit dHash duplicate + 10-minute burst screening RPC, mobile intake protection)
+
+The overview groups complaints by submission date in India Standard Time. SLA compliance is the percentage of resolved or closed reports with a recorded resolution time and deadline that were resolved on time. Average resolution time measures submission to recorded resolution. Configuration edits affect future routing. Duplicate & burst screening (`poll_report_screening`) scans every 8s and flags related reports into `abuse_clusters` for admin inspection, duplicate merging, or account suspension.
+
+### 5. Free Cloud Deployment (Render Blueprint)
+
+The repository includes [`render.yaml`](render.yaml) to deploy **both** the FastAPI APIs (`/docs`, `/api/...`) and the mounted Admin/Officer Dashboard (`/admin/`) together on Render's free web tier (backed by cloud Supabase):
+
+1. Create a **New -> Blueprint** (or **Web Service**) on Render connected to this repository (keep **Root Directory** blank at repo root so `/admin` can mount `admin-dashboard/`).
+2. Confirm Build Command (`pip install --upgrade pip && pip install -r backend/requirements.txt`) and Start Command (`cd backend && uvicorn main:app --host 0.0.0.0 --port $PORT`).
+3. Set the secret environment variables in Render (`SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `GEMINI_API_KEY`); `TRUST_PROXY_HEADERS=true` and `RATE_LIMIT_ENABLED=true` are preconfigured in `render.yaml`.
+4. Point `EXPO_PUBLIC_API_URL` in `civiclens-app/.env` to your `https://<service>.onrender.com` URL so mobile clients reach the hosted backend over HTTPS.
+
 ---
 
 ## 🔒 Security & Privacy
@@ -196,10 +216,10 @@ civiclens/
 | **Step 1** | **SLA Escalation Engine** (Autonomous 60s Background Poller, Auto-Escalation, Audit Trail) | ✅ Completed |
 | **Step 2** | **Citizen Confirmation & Dispute Loop** (FR-C7 / FR-O4, Proof Photo, 7-Day Auto-Close) | ✅ Completed |
 | **Neighbourhood** | **5km Geofenced Feed & Atomic Upvotes** (Haversine Filter, Anonymous Cards, Trigger Sync) | ✅ Completed |
-| **Step 3** | **Municipal Officer Web Portal** (React Dashboard for Triage, Field Assignment, and Resolution) | ⏳ In Progress |
+| **Step 3** | **City Admin & Ward Officer Web Portal** (`/admin/` Dashboard, Area Officer Assignment, Ward Queue, Triage & Proof Resolution) | ✅ Completed |
 | **Step 4** | **Push Notifications** (Real-time updates on ticket assignment, escalation, and resolution) | 📋 Planned |
-| **Step 5** | **Admin Analytics & Spatial Heatmaps** (Department SLA Compliance, Ward Ranking, Public Map) | 📋 Planned |
-| **Step 6** | **AI Duplicate Detection Engine** (Perceptual Image Hashing `pHash` + Proximity Clustering) | 📋 Planned |
+| **Step 5** | **Admin Analytics & Spatial Heatmaps** (Admin Metrics & Performance ✅; Public No-Login Heatmap UI 📋) | ⏳ Partial |
+| **Step 6** | **Duplicate & Burst Abuse Screening** (64-bit dHash + 50m Proximity Matching, 10m Burst Detection & Admin Review Queue) | ✅ Completed |
 
 ---
 

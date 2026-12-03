@@ -17,11 +17,27 @@ import logging
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Query, BackgroundTasks
+from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Query, Depends, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse
+from fastapi.staticfiles import StaticFiles
 
+from admin_dashboard import router as admin_router, active_admin, signed_in_user
+from officer_workflow import router as officer_router, resolve as officer_resolve, ward_officer
+from report_screening import poll_report_screening
+from rate_limiter import (
+    enforce_citizen_actor_limit,
+    enforce_submit_actor_limit,
+    get_device_fingerprint,
+    limit_ai_trigger,
+    limit_citizen_ip,
+    limit_read,
+    limit_staff_ip,
+    limit_submit_ip,
+)
 from config import get_settings
 from database import supabase_admin
 from ai_service import analyze_complaint_image
@@ -39,8 +55,6 @@ from schemas import (
     HeatmapPoint,
     HealthResponse,
     ConfirmResolutionRequest,
-    DisputeResolutionRequest,
-    OfficialResolveRequest,
     ResolutionActionResponse,
 )
 
@@ -89,12 +103,15 @@ async def run_complaint_pipeline(
     except Exception as e:
         logger.error(f"Complaint pipeline execution failed for {complaint_id}: {e}", exc_info=True)
         try:
+            ward_id = None
+            if latitude is not None and longitude is not None:
+                ward_id = supabase_admin.rpc("find_ward_for_point", {"lat": latitude, "lng": longitude}).execute().data
             supabase_admin.table("complaints").update({
-                "status": "Low-Confidence",
+                "ward_id": ward_id, "status": "Low-Confidence",
                 "category": "other",
                 "severity": "low",
                 "ai_description": f"Analysis encountered error: {str(e)[:150]}. Sent for human review.",
-            }).eq("id", complaint_id).execute()
+            }).eq("id", complaint_id).eq("status", "Processing").execute()
 
             supabase_admin.table("audit_logs").insert({
                 "complaint_id": complaint_id,
@@ -133,7 +150,10 @@ async def poll_unprocessed_complaints():
                     continue
                 logger.info(f"[Auto-Worker] Picked up unclassified complaint {cid}. Marking Processing...")
                 # Immediately mark as Processing so it is not re-queried on next tick
-                supabase_admin.table("complaints").update({"status": "Processing"}).eq("id", cid).execute()
+                claimed = (supabase_admin.table("complaints").update({"status": "Processing"})
+                           .eq("id", cid).eq("status", "Submitted").eq("category", "pending").execute())
+                if not claimed.data:
+                    continue
 
                 # Process asynchronously in background
                 asyncio.create_task(
@@ -175,21 +195,15 @@ async def poll_sla_escalations():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    ai_worker = asyncio.create_task(poll_unprocessed_complaints())
-    sla_worker = asyncio.create_task(poll_sla_escalations())
+    workers = [asyncio.create_task(job()) for job in (
+        poll_unprocessed_complaints, poll_sla_escalations, poll_report_screening
+    )]
     try:
         yield
     finally:
-        ai_worker.cancel()
-        sla_worker.cancel()
-        try:
-            await ai_worker
-        except asyncio.CancelledError:
-            pass
-        try:
-            await sla_worker
-        except asyncio.CancelledError:
-            pass
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
 
 
 app = FastAPI(
@@ -198,6 +212,9 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+app.include_router(admin_router)
+app.include_router(officer_router)
+app.mount("/admin", StaticFiles(directory=Path(__file__).resolve().parents[1] / "admin-dashboard", html=True), name="admin-dashboard")
 
 # CORS — allow the mobile app and future web dashboard
 app.add_middleware(
@@ -206,12 +223,19 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Retry-After", "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset"],
 )
 
 
 # ---------------------------------------------------------------------------
-# Health Check
+# Health Check & Root Dashboard Redirect
 # ---------------------------------------------------------------------------
+
+@app.get("/", include_in_schema=False)
+async def root_redirect():
+    """Redirect bare service root to the mounted Admin & Officer Dashboard."""
+    return RedirectResponse(url="/admin/")
+
 
 @app.get("/health", response_model=HealthResponse, tags=["System"])
 async def health_check():
@@ -229,13 +253,17 @@ async def health_check():
     status_code=201,
     tags=["Complaints"],
     summary="Submit a new civic complaint",
+    dependencies=[Depends(limit_submit_ip)],
 )
 async def submit_complaint(
-    background_tasks: BackgroundTasks,
+    request: Request,
+    response: Response,
+    user_id: str = Depends(signed_in_user),
     photo: UploadFile = File(..., description="Live-captured photo of the issue"),
     latitude: float = Form(..., description="GPS latitude"),
     longitude: float = Form(..., description="GPS longitude"),
     description: Optional[str] = Form(None, description="Optional citizen note"),
+    device_fingerprint: Optional[str] = Form(None, description="Optional client device fingerprint"),
 ):
     """
     Accepts a photo + GPS coordinates + optional description.
@@ -245,8 +273,13 @@ async def submit_complaint(
     The AI classification worker (Phase 3) will pick this up asynchronously.
     """
     start = time.time()
+    fp = (device_fingerprint or "").strip()[:128] or get_device_fingerprint(request)
+    enforce_submit_actor_limit(request, response, user_id, fp)
 
     try:
+        profile = supabase_admin.table("users").select("is_suspended").eq("id", user_id).execute()
+        if not profile.data or profile.data[0]["is_suspended"]:
+            raise HTTPException(403, "An active citizen account is required to report.")
         # 1. Read photo bytes
         photo_bytes = await photo.read()
         file_ext = photo.filename.split(".")[-1] if photo.filename else "jpg"
@@ -264,6 +297,7 @@ async def submit_complaint(
 
         # 4. Insert complaint record
         complaint_data = {
+            "user_id": user_id,
             "description": description,
             "category": "pending",  # AI worker classifies this later
             "status": "Submitted",
@@ -271,6 +305,8 @@ async def submit_complaint(
             "latitude": latitude,
             "longitude": longitude,
         }
+        if fp:
+            complaint_data["device_fingerprint"] = fp
 
         result = (
             supabase_admin.table("complaints")
@@ -289,6 +325,7 @@ async def submit_complaint(
             "action": "complaint_submitted",
             "new_value": "Submitted",
             "actor_role": "citizen",
+            "actor_id": user_id,
             "notes": "Complaint submitted by citizen via mobile app.",
         }
         supabase_admin.table("audit_logs").insert(audit_entry).execute()
@@ -296,16 +333,7 @@ async def submit_complaint(
         elapsed = round((time.time() - start) * 1000)
         logger.info(f"Complaint {complaint_id} created in {elapsed}ms")
 
-        # 6. Enqueue AI classification & geospatial routing as background task (Phase 3)
-        background_tasks.add_task(
-            run_complaint_pipeline,
-            complaint_id=complaint_id,
-            photo_url=public_url_data,
-            user_description=description,
-            latitude=latitude,
-            longitude=longitude,
-        )
-
+        # The database poller claims both REST and mobile submissions.
         return ComplaintSubmitResponse(id=complaint_id)
 
     except HTTPException:
@@ -324,6 +352,7 @@ async def submit_complaint(
     response_model=list[ComplaintListItem],
     tags=["Complaints"],
     summary="List all complaints (paginated)",
+    dependencies=[Depends(limit_read)],
 )
 async def list_complaints(
     limit: int = Query(50, ge=1, le=100, description="Max results per page"),
@@ -368,6 +397,7 @@ async def list_complaints(
     response_model=list[HeatmapPoint],
     tags=["Public"],
     summary="Anonymized complaint locations for public heatmap",
+    dependencies=[Depends(limit_read)],
 )
 async def get_heatmap_data(
     limit: int = Query(500, ge=1, le=2000, description="Max points"),
@@ -408,6 +438,7 @@ async def get_heatmap_data(
     response_model=ComplaintDetailWithAudit,
     tags=["Complaints"],
     summary="Get full complaint details with audit trail",
+    dependencies=[Depends(limit_read)],
 )
 async def get_complaint_detail(complaint_id: str):
     """
@@ -455,12 +486,12 @@ async def get_complaint_detail(complaint_id: str):
     if complaint.get("assigned_to"):
         official_result = (
             supabase_admin.table("officials")
-            .select("name")
+            .select("display_name")
             .eq("id", complaint["assigned_to"])
             .execute()
         )
         if official_result.data:
-            official_name = official_result.data[0]["name"]
+            official_name = official_result.data[0]["display_name"]
 
     # Fetch audit trail
     audit_result = (
@@ -497,6 +528,8 @@ async def get_complaint_detail(complaint_id: str):
         latitude=complaint.get("latitude"),
         longitude=complaint.get("longitude"),
         ward_id=complaint.get("ward_id"),
+        duplicate_of=complaint.get("duplicate_of"),
+        field_worker=complaint.get("field_worker"),
         department_id=complaint.get("department_id"),
         assigned_to=complaint.get("assigned_to"),
         sla_deadline=str(complaint["sla_deadline"]) if complaint.get("sla_deadline") else None,
@@ -521,8 +554,15 @@ async def get_complaint_detail(complaint_id: str):
     "/api/complaints/{complaint_id}/classify",
     tags=["Complaints"],
     summary="Trigger or re-run AI classification and routing on an existing complaint",
+    dependencies=[Depends(limit_staff_ip)],
 )
-async def classify_complaint_endpoint(complaint_id: str):
+async def classify_complaint_endpoint(
+    complaint_id: str,
+    request: Request,
+    response: Response,
+    admin=Depends(active_admin),
+):
+    limit_ai_trigger(request, response, admin["id"])
     """
     On-demand trigger to classify an existing complaint with Gemini and route it.
     Useful for testing, backfilling, or admin re-evaluation.
@@ -541,6 +581,10 @@ async def classify_complaint_endpoint(complaint_id: str):
     if not photo_url:
         raise HTTPException(status_code=400, detail="Complaint has no photo_url to classify")
 
+    claim = (supabase_admin.table("complaints").update({"status": "Processing"})
+             .eq("id", complaint_id).in_("status", ["Submitted", "Low-Confidence"]).execute())
+    if not claim.data:
+        raise HTTPException(409, "Only pending or unreviewed tickets can be classified.")
     result = await run_complaint_pipeline(
         complaint_id=complaint_id,
         photo_url=photo_url,
@@ -560,7 +604,7 @@ async def classify_complaint_endpoint(complaint_id: str):
     tags=["System"],
     summary="Manually trigger SLA breach check and escalation",
 )
-async def manual_sla_check():
+async def manual_sla_check(admin=Depends(active_admin)):
     """
     On-demand SLA breach scanner. Useful for testing or admin-triggered checks.
     The background worker already runs this every 60 seconds automatically.
@@ -581,19 +625,23 @@ async def manual_sla_check():
     response_model=ResolutionActionResponse,
     tags=["Citizen Resolution Loop"],
     summary="Citizen confirms issue resolution (FR-C7: Resolved -> Closed)",
+    dependencies=[Depends(limit_citizen_ip)],
 )
 async def confirm_resolution(
     complaint_id: str,
+    response: Response,
     body: Optional[ConfirmResolutionRequest] = None,
+    user_id: str = Depends(signed_in_user),
 ):
     """
     FR-C7: Citizen confirms that the reported issue has been satisfactorily resolved.
     Transitions complaint status from 'Resolved' to 'Closed' and records an audit log entry.
     """
+    enforce_citizen_actor_limit(response, user_id)
     res = (
         supabase_admin.table("complaints")
         .select("id, status")
-        .eq("id", complaint_id)
+        .eq("id", complaint_id).eq("user_id", user_id)
         .execute()
     )
     if not res.data:
@@ -607,15 +655,18 @@ async def confirm_resolution(
         )
 
     now_iso = datetime.now(timezone.utc).isoformat()
-    supabase_admin.table("complaints").update({
+    changed = supabase_admin.table("complaints").update({
         "status": "Closed",
         "closed_at": now_iso,
-    }).eq("id", complaint_id).execute()
+    }).eq("id", complaint_id).eq("user_id", user_id).eq("status", "Resolved").execute()
+    if not changed.data:
+        raise HTTPException(409, "The ticket has already changed.")
 
     notes = (body.notes.strip() if body and body.notes else "") or "Citizen confirmed resolution. Ticket closed."
     audit_entry = {
         "complaint_id": complaint_id,
         "actor_role": "citizen",
+        "actor_id": user_id,
         "action": "citizen_confirmed",
         "old_value": "Resolved",
         "new_value": "Closed",
@@ -640,9 +691,12 @@ async def confirm_resolution(
     response_model=ResolutionActionResponse,
     tags=["Citizen Resolution Loop"],
     summary="Citizen disputes resolution (FR-C7: Resolved -> Reopened)",
+    dependencies=[Depends(limit_citizen_ip)],
 )
 async def dispute_resolution(
     complaint_id: str,
+    response: Response,
+    user_id: str = Depends(signed_in_user),
     reason: str = Form(..., description="Explanation of why the issue is still unresolved"),
     photo: Optional[UploadFile] = File(None, description="Optional photo proof of unresolved issue"),
 ):
@@ -650,10 +704,11 @@ async def dispute_resolution(
     FR-C7: Citizen disputes that the issue was resolved (e.g. work incomplete or sub-par).
     Transitions complaint status from 'Resolved' to 'Reopened' and logs the citizen's dispute notes and proof photo.
     """
+    enforce_citizen_actor_limit(response, user_id)
     res = (
         supabase_admin.table("complaints")
         .select("id, status")
-        .eq("id", complaint_id)
+        .eq("id", complaint_id).eq("user_id", user_id)
         .execute()
     )
     if not res.data:
@@ -682,9 +737,11 @@ async def dispute_resolution(
             logger.warning(f"Could not upload dispute photo: {e}")
 
     # Reopen ticket
-    supabase_admin.table("complaints").update({
+    changed = supabase_admin.table("complaints").update({
         "status": "Reopened",
-    }).eq("id", complaint_id).execute()
+    }).eq("id", complaint_id).eq("user_id", user_id).eq("status", "Resolved").execute()
+    if not changed.data:
+        raise HTTPException(409, "The ticket has already changed.")
 
     notes_str = f"Citizen disputed resolution: {reason.strip()}"
     if dispute_photo_url:
@@ -693,6 +750,7 @@ async def dispute_resolution(
     audit_entry = {
         "complaint_id": complaint_id,
         "actor_role": "citizen",
+        "actor_id": user_id,
         "action": "citizen_disputed",
         "old_value": "Resolved",
         "new_value": "Reopened",
@@ -718,69 +776,12 @@ async def dispute_resolution(
     tags=["Official Actions"],
     summary="Mark complaint as Resolved (FR-O4: Official attaches proof & notes)",
 )
-async def resolve_complaint(
-    complaint_id: str,
-    resolution_notes: str = Form(..., description="Details of the repair or work performed"),
-    resolution_photo: Optional[UploadFile] = File(None, description="Official proof photo of completed work"),
+def resolve_complaint(
+    complaint_id: uuid.UUID, resolution_notes: str = Form(..., max_length=2000),
+    resolution_photo: UploadFile = File(...), officer=Depends(ward_officer),
 ):
-    """
-    FR-O4: Official marks complaint as Resolved with mandatory notes and optional proof photo.
-    This opens the 7-day citizen confirmation / dispute window (FR-C7).
-    """
-    res = (
-        supabase_admin.table("complaints")
-        .select("id, status")
-        .eq("id", complaint_id)
-        .execute()
-    )
-    if not res.data:
-        raise HTTPException(status_code=404, detail="Complaint not found")
-
-    complaint = res.data[0]
-    old_status = complaint["status"]
-
-    resolution_photo_url = None
-    if resolution_photo:
-        try:
-            photo_bytes = await resolution_photo.read()
-            ext = resolution_photo.filename.split(".")[-1] if resolution_photo.filename else "jpg"
-            file_name = f"resolution-{uuid.uuid4().hex}.{ext}"
-            supabase_admin.storage.from_("complaint-photos").upload(
-                path=file_name,
-                file=photo_bytes,
-                file_options={"content-type": resolution_photo.content_type or "image/jpeg"},
-            )
-            resolution_photo_url = supabase_admin.storage.from_("complaint-photos").get_public_url(file_name)
-        except Exception as e:
-            logger.warning(f"Could not upload resolution photo: {e}")
-
-    now_iso = datetime.now(timezone.utc).isoformat()
-    update_payload = {
-        "status": "Resolved",
-        "resolved_at": now_iso,
-        "resolution_notes": resolution_notes.strip(),
-    }
-    if resolution_photo_url:
-        update_payload["resolution_photo_url"] = resolution_photo_url
-
-    supabase_admin.table("complaints").update(update_payload).eq("id", complaint_id).execute()
-
-    audit_entry = {
-        "complaint_id": complaint_id,
-        "actor_role": "official",
-        "action": "official_resolved",
-        "old_value": old_status,
-        "new_value": "Resolved",
-        "notes": f"Work completed: {resolution_notes.strip()}" + (f" | Proof: {resolution_photo_url}" if resolution_photo_url else ""),
-    }
-    supabase_admin.table("audit_logs").insert(audit_entry).execute()
-
-    logger.info(f"Complaint {complaint_id} marked Resolved by official (was '{old_status}')")
-    return ResolutionActionResponse(
-        id=complaint_id,
-        status="Resolved",
-        message="Complaint marked as Resolved. Citizen confirmation window is now active.",
-    )
+    updated = officer_resolve(complaint_id, resolution_notes, resolution_photo, officer)
+    return ResolutionActionResponse(**updated, message="Resolution submitted for citizen verification.")
 
 
 # ---------------------------------------------------------------------------
@@ -792,7 +793,7 @@ async def resolve_complaint(
     tags=["System"],
     summary="Trigger auto-close check for Resolved complaints older than 7 days",
 )
-async def manual_auto_close_check(days: int = Query(7, ge=1, le=30)):
+async def manual_auto_close_check(days: int = Query(7, ge=1, le=30), admin=Depends(active_admin)):
     count = await check_and_autoclose_resolved_complaints(days_threshold=days)
     return {
         "closed_count": count,

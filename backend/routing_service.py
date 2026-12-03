@@ -128,7 +128,10 @@ async def route_and_assign_complaint(
         "status": new_status,
     }
 
-    supabase_admin.table("complaints").update(update_payload).eq("id", complaint_id).execute()
+    changed = (supabase_admin.table("complaints").update(update_payload)
+               .eq("id", complaint_id).eq("status", "Processing").execute())
+    if not changed.data:
+        return {"complaint_id": complaint_id, "message": "Ticket has already changed."}
 
     # 7. Record Immutable Audit Log Entry
     notes_parts = [

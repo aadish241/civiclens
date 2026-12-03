@@ -57,6 +57,8 @@ class ComplaintDetail(BaseModel):
     longitude: Optional[float] = None
     ward_id: Optional[str] = None
     department_id: Optional[str] = None
+    duplicate_of: Optional[str] = None
+    field_worker: Optional[str] = None
     assigned_to: Optional[str] = None
     sla_deadline: Optional[str] = None
     resolved_at: Optional[str] = None

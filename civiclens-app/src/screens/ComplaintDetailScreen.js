@@ -20,10 +20,8 @@ import * as ImagePicker from 'expo-image-picker';
 import { supabase } from '../lib/supabase';
 import {
   fetchComplaintDetail,
-  triggerAiClassification,
   confirmComplaintResolution,
   disputeComplaintResolution,
-  resolveComplaintByOfficial,
 } from '../lib/api';
 import { Colors, Shadows, Radius, FontSize, Spacing } from '../constants/design';
 
@@ -42,24 +40,24 @@ const STATUS_CONFIG = {
   Assigned: { color: '#0284C7', icon: '👤', label: 'Assigned to Ward' },
   'In Progress': { color: '#2563EB', icon: '🔧', label: 'Work In Progress' },
   Resolved: { color: '#059669', icon: '✅', label: 'Resolved (Pending Verification)' },
-  Closed: { color: '#64748B', icon: '🔒', label: 'Closed & Confirmed' },
+  Closed: { color: '#64748B', icon: '🔒', label: 'Closed' },
   Reopened: { color: '#DC2626', icon: '🔄', label: 'Reopened by Citizen' },
   Escalated: { color: '#DC2626', icon: '🚨', label: 'SLA Escalated' },
 };
 
 const KNOWN_WARDS = {
   '10000000-0000-0000-0000-000000000001': 'W-01 — Thapar / Bhadson Road',
-  '10000000-0000-0000-0000-000000000002': 'W-02 — Model Town',
-  '10000000-0000-0000-0000-000000000003': 'W-03 — Lehal Colony',
-  '10000000-0000-0000-0000-000000000004': 'W-04 — Urban Estate Phase 1',
-  '10000000-0000-0000-0000-000000000005': 'W-05 — Baradari / Rajpura Road',
+  '10000000-0000-0000-0000-000000000002': 'W-02 — Urban Estate / Sector 7',
+  '10000000-0000-0000-0000-000000000003': 'W-03 — Old City / Purani Mandi',
+  '10000000-0000-0000-0000-000000000004': 'W-04 — Model Town / Lajpat Nagar',
+  '10000000-0000-0000-0000-000000000005': 'W-05 — Rajpura Road / Bahadurgarh',
 };
 
 const KNOWN_DEPARTMENTS = {
   '00000000-0000-0000-0000-000000000001': 'Roads & Infrastructure',
-  '00000000-0000-0000-0000-000000000002': 'Sanitation & Solid Waste',
-  '00000000-0000-0000-0000-000000000003': 'Streetlighting & Electrical',
-  '00000000-0000-0000-0000-000000000004': 'Water Supply & Sewerage',
+  '00000000-0000-0000-0000-000000000002': 'Sanitation & Waste',
+  '00000000-0000-0000-0000-000000000003': 'Electrical & Streetlights',
+  '00000000-0000-0000-0000-000000000004': 'Water Supply & Drainage',
   '00000000-0000-0000-0000-000000000005': 'General Maintenance',
 };
 
@@ -68,7 +66,6 @@ export default function ComplaintDetailScreen({ route, navigation }) {
   const [complaint, setComplaint] = useState(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [classifying, setClassifying] = useState(false);
 
   // Resolution & Dispute states (Step 2)
   const [confirming, setConfirming] = useState(false);
@@ -76,9 +73,10 @@ export default function ComplaintDetailScreen({ route, navigation }) {
   const [disputeReason, setDisputeReason] = useState('');
   const [disputePhoto, setDisputePhoto] = useState(null);
   const [disputing, setDisputing] = useState(false);
-  const [resolvingDev, setResolvingDev] = useState(false);
+  const [error, setError] = useState(null);
 
   const fetchComplaint = useCallback(async () => {
+    setError(null);
     try {
       // 1. Try backend API first for rich joined data + real immutable audit trail
       try {
@@ -101,77 +99,25 @@ export default function ComplaintDetailScreen({ route, navigation }) {
       if (error) throw error;
       if (data) {
         const wardName = data.ward_id
-          ? KNOWN_WARDS[data.ward_id] || 'W-01 — Thapar / Bhadson Road'
+          ? KNOWN_WARDS[data.ward_id] || 'Patiala Municipal Ward'
           : null;
         const deptName = data.department_id
-          ? KNOWN_DEPARTMENTS[data.department_id] || 'General Maintenance'
+          ? KNOWN_DEPARTMENTS[data.department_id] || 'Municipal Department'
           : null;
 
-        // Build fallback audit trail
-        const logs = [
-          {
-            id: 'log-1',
-            action: 'complaint_submitted',
-            new_value: 'Submitted',
-            actor_role: 'citizen',
-            notes: 'Issue reported with photo and GPS coordinates.',
-            created_at: data.created_at,
-          },
-        ];
-
-        if (data.status !== 'Submitted' && data.status !== 'Processing') {
-          logs.push({
-            id: 'log-2',
-            action: 'ai_classified',
-            new_value: data.status,
-            actor_role: 'system',
-            notes: data.ai_description || `AI classified issue as ${data.category} (${data.severity} severity).`,
-            created_at: data.updated_at || data.created_at,
-          });
-        }
-
-        if (data.status === 'Resolved' || data.resolved_at) {
-          logs.push({
-            id: 'log-3',
-            action: 'official_resolved',
-            new_value: 'Resolved',
-            actor_role: 'official',
-            notes: data.resolution_notes || 'Municipal official completed repair work.',
-            created_at: data.resolved_at || data.updated_at,
-          });
-        }
-
-        if (data.status === 'Closed' || data.closed_at) {
-          logs.push({
-            id: 'log-4',
-            action: 'citizen_confirmed',
-            new_value: 'Closed',
-            actor_role: 'citizen',
-            notes: 'Citizen confirmed resolution. Ticket closed.',
-            created_at: data.closed_at || data.updated_at,
-          });
-        }
-
-        if (data.status === 'Reopened') {
-          logs.push({
-            id: 'log-5',
-            action: 'citizen_disputed',
-            new_value: 'Reopened',
-            actor_role: 'citizen',
-            notes: 'Resolution disputed by citizen.',
-            created_at: data.updated_at,
-          });
-        }
-
+        const { data: history } = await supabase.from('audit_logs')
+          .select('id,action,old_value,new_value,actor_role,notes,created_at')
+          .eq('complaint_id', complaintId).order('created_at');
         setComplaint({
           ...data,
           ward_name: wardName,
           department_name: deptName,
-          audit_trail: logs,
+          audit_trail: history || [],
         });
       }
     } catch (err) {
       console.warn('Error fetching complaint:', err.message);
+      setError(err.message || 'Unable to load ticket. Please check your network.');
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -181,6 +127,13 @@ export default function ComplaintDetailScreen({ route, navigation }) {
   useEffect(() => {
     fetchComplaint();
   }, [fetchComplaint]);
+
+  useEffect(() => {
+    const unsubscribe = navigation.addListener('focus', () => {
+      fetchComplaint();
+    });
+    return unsubscribe;
+  }, [navigation, fetchComplaint]);
 
   // Auto-poll every 2.5s if classification or routing is still pending
   useEffect(() => {
@@ -201,28 +154,6 @@ export default function ComplaintDetailScreen({ route, navigation }) {
   const onRefresh = () => {
     setRefreshing(true);
     fetchComplaint();
-  };
-
-  const runAiAnalysis = async () => {
-    setClassifying(true);
-    try {
-      await supabase
-        .from('complaints')
-        .update({ status: 'Submitted', category: 'pending' })
-        .eq('id', complaintId);
-
-      try {
-        await triggerAiClassification(complaintId);
-      } catch (_) {}
-
-      await fetchComplaint();
-      Alert.alert('AI Analysis Triggered', 'Assessment is running in background and will update in a moment.');
-    } catch (err) {
-      console.error(err);
-      Alert.alert('AI Error', err.message ?? 'Could not trigger AI classification.');
-    } finally {
-      setClassifying(false);
-    }
   };
 
   // Step 2: Citizen Confirmation
@@ -299,34 +230,6 @@ export default function ComplaintDetailScreen({ route, navigation }) {
     }
   };
 
-  // Dev / Testing Helper: Simulate Official Resolution
-  const handleDevSimulateResolve = () => {
-    Alert.alert(
-      '🛠️ Simulate Official Resolution',
-      'Mark this ticket as Resolved with official notes and proof to test the Citizen Confirm / Dispute loop?',
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Mark Resolved',
-          onPress: async () => {
-            setResolvingDev(true);
-            try {
-              await resolveComplaintByOfficial(complaintId, {
-                resolutionNotes: 'Field crew dispatched: Pothole filled with cold-mix asphalt, leveled, and compacted. Site cleared for traffic.',
-              });
-              Alert.alert('Simulated Resolution', 'Complaint status is now "Resolved". You can now test Confirm or Dispute!');
-              await fetchComplaint();
-            } catch (err) {
-              Alert.alert('Error', err.message || 'Failed to simulate resolution.');
-            } finally {
-              setResolvingDev(false);
-            }
-          },
-        },
-      ]
-    );
-  };
-
   const copyId = () => {
     Alert.alert('Complaint ID', complaintId);
   };
@@ -339,6 +242,23 @@ export default function ComplaintDetailScreen({ route, navigation }) {
           <Text style={{ marginTop: Spacing.md, color: Colors.textMuted }}>
             Loading municipal ticket...
           </Text>
+        </View>
+      </SafeAreaView>
+    );
+  }
+
+  if (error && !complaint) {
+    return (
+      <SafeAreaView style={styles.safe}>
+        <View style={styles.center}>
+          <Text style={{ fontSize: 48, marginBottom: Spacing.base }}>⚠️</Text>
+          <Text style={styles.errorTitle}>Unable to load ticket</Text>
+          <Text style={[styles.errorSubtitle, { textAlign: 'center', paddingHorizontal: 24 }]}>
+            {error}
+          </Text>
+          <TouchableOpacity style={styles.retryBtn} onPress={() => { setLoading(true); fetchComplaint(); }}>
+            <Text style={styles.retryBtnText}>Retry</Text>
+          </TouchableOpacity>
         </View>
       </SafeAreaView>
     );
@@ -396,6 +316,10 @@ export default function ComplaintDetailScreen({ route, navigation }) {
               ) : complaint.status === 'Resolved' ? (
                 <Text style={styles.statusSubtext}>
                   Official submitted resolution proof. Awaiting your verification.
+                </Text>
+              ) : complaint.field_worker ? (
+                <Text style={styles.statusSubtext}>
+                  Assigned to field worker: {complaint.field_worker}
                 </Text>
               ) : (
                 <Text style={styles.statusSubtext}>Tracking municipal ticket</Text>
@@ -515,9 +439,9 @@ export default function ComplaintDetailScreen({ route, navigation }) {
           <View style={styles.closedBanner}>
             <Text style={{ fontSize: 22, marginRight: Spacing.sm }}>🎉</Text>
             <View style={{ flex: 1 }}>
-              <Text style={styles.closedBannerTitle}>Ticket Closed & Confirmed</Text>
+              <Text style={styles.closedBannerTitle}>Ticket Closed</Text>
               <Text style={styles.closedBannerSub}>
-                Citizen verified resolution. This municipal ticket is officially completed and archived.
+                {complaint.duplicate_of ? `Linked to original report ${complaint.duplicate_of.slice(0, 8)} after duplicate review.` : 'This ticket is closed. See the timeline for the recorded outcome.'}
               </Text>
             </View>
           </View>
@@ -607,6 +531,25 @@ export default function ComplaintDetailScreen({ route, navigation }) {
             </View>
           </View>
 
+          {complaint.official_name && (
+            <View style={styles.routingRow}>
+              <Text style={styles.routingIcon}>👮</Text>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.routingLabel}>Ward Officer:</Text>
+                <Text style={styles.routingValue}>{complaint.official_name}</Text>
+              </View>
+            </View>
+          )}
+
+          {complaint.field_worker && (
+            <View style={styles.routingRow}>
+              <Text style={styles.routingIcon}>👷</Text>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.routingLabel}>Assigned Field Worker:</Text>
+                <Text style={styles.routingValue}>{complaint.field_worker}</Text>
+              </View>
+            </View>
+          )}
           {complaint.sla_deadline && (
             <View style={styles.routingRow}>
               <Text style={styles.routingIcon}>⏱️</Text>
@@ -728,36 +671,6 @@ export default function ComplaintDetailScreen({ route, navigation }) {
             ))}
           </View>
         )}
-
-        {/* Dev / Test Helper: Simulate Official Resolution */}
-        {['Assigned', 'In Progress', 'Escalated'].includes(complaint.status) && (
-          <TouchableOpacity
-            style={[styles.devResolveBtn, resolvingDev && { opacity: 0.6 }]}
-            onPress={handleDevSimulateResolve}
-            disabled={resolvingDev}
-          >
-            {resolvingDev ? (
-              <ActivityIndicator color={Colors.primary} size="small" />
-            ) : (
-              <Text style={styles.devResolveBtnText}>
-                🛠️ [Test Step 2] Simulate Official Marking as Resolved
-              </Text>
-            )}
-          </TouchableOpacity>
-        )}
-
-        {/* Re-analyze Button for testing / updating */}
-        <TouchableOpacity
-          style={[styles.classifyButton, classifying && { opacity: 0.6 }]}
-          onPress={runAiAnalysis}
-          disabled={classifying}
-        >
-          {classifying ? (
-            <ActivityIndicator color={Colors.primary} />
-          ) : (
-            <Text style={styles.classifyButtonText}>⚡ Re-run AI Classification & Routing</Text>
-          )}
-        </TouchableOpacity>
 
         <Text style={styles.pullHint}>Pull down to refresh ticket status</Text>
       </ScrollView>
@@ -946,7 +859,7 @@ const styles = StyleSheet.create({
   resolutionPhoto: {
     width: '100%',
     height: 180,
-    backgroundColor: Colors.cardBg,
+    backgroundColor: Colors.card,
   },
   resolutionPhotoBadge: {
     position: 'absolute',
@@ -989,7 +902,7 @@ const styles = StyleSheet.create({
 
   // Citizen Action Card
   actionCard: {
-    backgroundColor: Colors.cardBg,
+    backgroundColor: Colors.card,
     borderRadius: Radius.lg,
     padding: Spacing.lg,
     marginBottom: Spacing.base,
@@ -1039,7 +952,7 @@ const styles = StyleSheet.create({
   },
   disputeBtn: {
     flex: 1,
-    backgroundColor: Colors.cardBg,
+    backgroundColor: Colors.card,
     borderColor: '#DC2626',
     borderWidth: 1.5,
     paddingVertical: Spacing.md,
@@ -1116,12 +1029,12 @@ const styles = StyleSheet.create({
   photo: {
     width: '100%',
     height: 240,
-    backgroundColor: Colors.cardBg,
+    backgroundColor: Colors.card,
   },
 
   // Cards
   card: {
-    backgroundColor: Colors.cardBg,
+    backgroundColor: Colors.card,
     borderRadius: Radius.lg,
     padding: Spacing.lg,
     marginBottom: Spacing.base,
@@ -1330,38 +1243,6 @@ const styles = StyleSheet.create({
   },
 
   // Dev simulation button
-  devResolveBtn: {
-    backgroundColor: '#F3E8FF',
-    borderColor: '#A855F7',
-    borderWidth: 1,
-    borderRadius: Radius.lg,
-    paddingVertical: Spacing.md,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: Spacing.base,
-  },
-  devResolveBtnText: {
-    color: '#7E22CE',
-    fontSize: FontSize.sm,
-    fontWeight: '700',
-  },
-
-  // Action Buttons
-  classifyButton: {
-    backgroundColor: Colors.primary + '15',
-    borderColor: Colors.primary,
-    borderWidth: 1,
-    borderRadius: Radius.lg,
-    paddingVertical: Spacing.md,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: Spacing.base,
-  },
-  classifyButtonText: {
-    color: Colors.primary,
-    fontSize: FontSize.sm,
-    fontWeight: '700',
-  },
   pullHint: {
     textAlign: 'center',
     fontSize: FontSize.xs,
@@ -1376,7 +1257,7 @@ const styles = StyleSheet.create({
     justifyContent: 'flex-end',
   },
   modalContainer: {
-    backgroundColor: Colors.cardBg,
+    backgroundColor: Colors.card,
     borderTopLeftRadius: Radius.xl,
     borderTopRightRadius: Radius.xl,
     padding: Spacing.xl,

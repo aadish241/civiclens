@@ -1,0 +1,7 @@
+{
+  "category": "pothole",
+  "severity": "medium",
+  "confidence_score": 0.98,
+  "ai_description": "A depression in the asphalt pavement containing standing water and loose aggregate, located along the edge of the roadway. The structural wearing course has broken down, leaving exposed base material.",
+  "is_civic_issue": true
+}
