@@ -18,6 +18,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as ImagePicker from 'expo-image-picker';
 import { supabase } from '../lib/supabase';
+import { formatPhotoAssessment } from '../lib/photoAssessment';
 import {
   fetchComplaintDetail,
   confirmComplaintResolution,
@@ -587,7 +588,7 @@ export default function ComplaintDetailScreen({ route, navigation }) {
                 <View style={styles.aiBadgeRow}>
                   <Text style={styles.aiBadgeText}>Photo assessment</Text>
                 </View>
-                <Text style={styles.aiDescriptionText}>{complaint.ai_description}</Text>
+                <Text style={styles.aiDescriptionText}>{formatPhotoAssessment(complaint.ai_description)}</Text>
               </View>
             )}
 

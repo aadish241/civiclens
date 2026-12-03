@@ -33,6 +33,7 @@ def test_classifies_stored_photos_with_local_clip(monkeypatch, filename, categor
                         lambda **kw: client(transport=httpx.MockTransport(serve_photo), **kw))
     result = asyncio.run(ai_service.analyze_complaint_image(url, "unrelated citizen note"))
     assert result["model"] == "CLIP ViT-B/32" and result["category"] == category
+    assert result["ai_description"].startswith("AI Classifier matched this photo")
     assert result["is_civic_issue"] and 0 < result["confidence_score"] <= 1
     assert result["severity"] in {"low", "medium", "high"}
     assert requests == [("GET", url)]

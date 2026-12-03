@@ -12,6 +12,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { supabase } from '../lib/supabase';
+import { formatPhotoAssessment } from '../lib/photoAssessment';
 import { Colors, Shadows, Radius, FontSize, Spacing } from '../constants/design';
 
 const STATUS_CONFIG = {
@@ -159,7 +160,7 @@ export default function HomeScreen({ navigation }) {
 
               {/* Description */}
               <Text style={styles.complaintDesc} numberOfLines={2}>
-                {lastComplaint.ai_description || lastComplaint.category || 'Civic issue reported'}
+                {formatPhotoAssessment(lastComplaint.ai_description) || lastComplaint.category || 'Civic issue reported'}
               </Text>
 
               {/* Meta */}

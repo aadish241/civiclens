@@ -14,6 +14,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as Location from 'expo-location';
 import { supabase } from '../lib/supabase';
+import { formatPhotoAssessment } from '../lib/photoAssessment';
 import { Colors, Shadows, Radius, FontSize, Spacing } from '../constants/design';
 
 // Only show complaints actively being worked on by the municipality
@@ -265,7 +266,7 @@ export default function NeighbourhoodScreen({ navigation }) {
 
           {/* AI Description — anonymous, no user info */}
           <Text style={styles.description} numberOfLines={3}>
-            {item.ai_description || 'Civic issue reported in the neighbourhood.'}
+            {formatPhotoAssessment(item.ai_description) || 'Civic issue reported in the neighbourhood.'}
           </Text>
 
           {/* Severity + Time + Distance */}

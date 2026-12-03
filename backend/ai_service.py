@@ -77,9 +77,9 @@ def _classify(raw):
     severity = None
     if civic:
         severity = SEVERITIES[int((vectors[f"severity_{label}"] @ embedding).argmax())]
-        description = f"{MODEL_NAME} matched this photo to {LABELS[label]}. Estimated priority: {severity}."
+        description = f"AI Classifier matched this photo to {LABELS[label]}. Estimated priority: {severity}."
     else:
-        description = f"{MODEL_NAME} found no clear civic issue in this photo. A ward officer will review it."
+        description = "AI Classifier found no clear civic issue in this photo. A ward officer will review it."
     return {
         "model": MODEL_NAME, "category": label if civic else "other", "severity": severity,
         "confidence_score": float(weights[best] / weights.sum()),
