@@ -45,16 +45,28 @@ Output JSON format strictly with these exact keys:
 """
 
 
+def _extract_gemini_error(resp: httpx.Response) -> str:
+    try:
+        err = resp.json().get("error") or {}
+        msg = err.get("message")
+        if msg:
+            return str(msg).strip().replace("\n", " ")[:180]
+    except Exception:
+        pass
+    return (resp.text or "").strip().replace("\n", " ")[:180]
+
+
 async def analyze_complaint_image(
     photo_url: str,
     user_description: Optional[str] = None
 ) -> Dict[str, Any]:
     """
-    Downloads the complaint photo from Supabase and passes it to Gemini 3.6 Flash
+    Downloads the complaint photo from Supabase and passes it to Gemini Flash
     along with the user's description. Returns structured classification dictionary.
     """
     settings = get_settings()
-    if not settings.gemini_api_key:
+    gemini_key = (settings.gemini_api_key or "").strip().strip('"').strip("'")
+    if not gemini_key:
         raise ValueError("GEMINI_API_KEY is not configured in environment.")
 
     # 1. Fetch the image bytes
@@ -93,17 +105,20 @@ async def analyze_complaint_image(
 
     # 3. Call Gemini API with automatic model fallback for 503 / high-demand spikes
     candidate_models = [
+        "gemini-3.5-flash-lite",
+        "gemini-3-flash-preview",
         "gemini-3.1-flash-lite",
         "gemini-3.6-flash",
         "gemini-3.5-flash",
+        "gemini-flash-lite-latest",
     ]
 
     resp_json = None
     last_error = None
 
-    async with httpx.AsyncClient(timeout=15.0) as client:
+    async with httpx.AsyncClient(timeout=25.0) as client:
         for model in candidate_models:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={settings.gemini_api_key}"
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
             try:
                 logger.info(f"Calling Gemini model: {model}")
                 resp = await client.post(url, json=payload)
@@ -120,14 +135,10 @@ async def analyze_complaint_image(
                         "raw_response": {"error": "Unable to process input image"}
                     }
 
-                if resp.status_code in (429, 503, 404):
-                    logger.warning(f"Model {model} returned {resp.status_code}, trying next candidate...")
-                    last_error = f"{model} returned HTTP {resp.status_code}"
-                    continue
-
                 if resp.status_code != 200:
-                    logger.warning(f"Model {model} returned unexpected status {resp.status_code}: {resp.text[:200]}")
-                    last_error = f"{model} returned HTTP {resp.status_code}"
+                    err_detail = _extract_gemini_error(resp)
+                    logger.warning(f"Model {model} returned {resp.status_code}: {err_detail}")
+                    last_error = f"{model} returned HTTP {resp.status_code}" + (f": {err_detail}" if err_detail else "")
                     continue
 
                 resp_json = resp.json()
