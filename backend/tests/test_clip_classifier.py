@@ -24,7 +24,7 @@ def offline_default(monkeypatch):
     monkeypatch.setattr(ai_service.get_settings(), "groq_api_key", None)
 
 
-@pytest.mark.parametrize("outcome", ["pothole", "unrelated", "malformed", "rate_limited", "short_limit"])
+@pytest.mark.parametrize("outcome", ["pothole", "unrelated", "private_wall", "unclear_wall", "malformed", "rate_limited", "short_limit"])
 def test_hosted_assessment_uses_photo_and_note(monkeypatch, outcome):
     monkeypatch.setattr(ai_service.get_settings(), "groq_api_key", SecretStr("offline-test"))
     url = f"{ai_service.get_settings().supabase_url}/storage/v1/object/public/complaint-photos/test.jpg"
@@ -47,7 +47,10 @@ def test_hosted_assessment_uses_photo_and_note(monkeypatch, outcome):
             return httpx.Response(429, headers={"retry-after": "0"})
         answer = {"category": "pothole", "severity": "medium", "confidence_score": 0.81,
                   "is_civic_issue": outcome != "unrelated", "ai_description": "Asphalt has broken away around a shallow depression.",
-                  "hazard_assessment": "The uneven edge could trip pedestrians."}
+                  "hazard_assessment": "The uneven edge could trip pedestrians.", "civic_setting": "public_asset"}
+        if outcome in {"private_wall", "unclear_wall"}:
+            answer.update(category="other", ai_description="Wall covered with posters.",
+                          civic_setting="private_setting" if outcome == "private_wall" else "unclear")
         if outcome == "malformed":
             answer["confidence_score"] = 7
         return httpx.Response(200, json={"choices":[{"message":{"content":json.dumps(answer)}}]})

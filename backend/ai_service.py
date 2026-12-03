@@ -47,6 +47,7 @@ class VisionAssessment(BaseModel):
     ai_description: str = Field(min_length=1, max_length=1200)
     hazard_assessment: str | None = Field(max_length=500)
     is_civic_issue: bool
+    civic_setting: Literal["public_asset", "private_setting", "unclear"]
 
 
 VISION_PROMPT = """Assess the attached citizen photo for municipal triage in Patiala.
@@ -63,9 +64,16 @@ and one useful detail, e.g. "Broken asphalt around a pothole at the curb." or
 Omit scenery, object inventories, possible consequences, advice, and model names.
 If no municipal issue is visible, write exactly "No municipal issue is visible in this photo."
 hazard_assessment: a short specific potential public risk if supported by the image, otherwise null.
-is_civic_issue: true for a visible or plausible public infrastructure or sanitation issue.
-Use false for random snapshots, indoor objects, selfies, or ordinary street scenes without a visible issue.
-A citizen note alone cannot turn an unrelated image into a municipal complaint."""
+civic_setting: classify the photo itself first. Use public_asset when a municipal asset or public
+setting is identifiable (a road pothole, public bin, streetlight or public facility may itself
+be sufficient). Use private_setting for a home or personal space, and unclear when ownership
+or setting cannot reasonably be inferred from the pixels. A bare wall with posters, stickers,
+stains or decorations and no identifiable public asset is private_setting or unclear.
+is_civic_issue: true only for a visible municipal defect in an identifiable public setting.
+The catch-all category other still requires both. Posters alone do not establish damage or
+unauthorized posting. Do not infer permission, public ownership or an offence from the note,
+ward, or GPS. If the image could equally be someone's room and shows no municipal asset,
+return false even when the note calls it dirty, illegal, or in need of maintenance."""
 
 
 def _vision_image(raw):
@@ -130,9 +138,10 @@ async def _assess(raw, note):
     except (httpx.RequestError, ValueError, KeyError, IndexError, TypeError) as exc:
         raise ClassifierUnavailable("Vision provider did not return a usable assessment.") from exc
     result = assessment.model_dump()
-    if not assessment.is_civic_issue:
-        result.update(category="other", severity=None)
-    summary = assessment.ai_description if assessment.is_civic_issue else NO_VISIBLE_ISSUE
+    civic = assessment.is_civic_issue and assessment.civic_setting == "public_asset"
+    if not civic:
+        result.update(is_civic_issue=False, category="other", severity=None)
+    summary = assessment.ai_description if civic else NO_VISIBLE_ISSUE
     return {**result, "model": VISION_MODEL, "ai_description": "AI Classifier: " + summary}
 
 
