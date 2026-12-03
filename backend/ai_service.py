@@ -14,7 +14,18 @@ from config import get_settings
 
 logger = logging.getLogger("civiclens.ai")
 
-GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent"
+GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+GEMINI_MODELS = (
+    "gemini-3.1-flash-lite", "gemini-flash-lite-latest", "gemini-3.5-flash-lite",
+    "gemini-3-flash-preview", "gemini-3.6-flash", "gemini-3.5-flash",
+)
+# Also recognize the previous release's failure text when recovering existing reports.
+GEMINI_OUTAGE_NOTE = "Gemini was unavailable. Your report is saved for review."
+LEGACY_GEMINI_FAILURE = "Analysis encountered error: All Gemini models failed."
+
+
+class GeminiUnavailable(RuntimeError):
+    """Contains only operator-safe information, never response bodies or credentials."""
 
 SYSTEM_PROMPT = """You are CivicLens AI, an expert municipal civil engineering and public works inspection system.
 Analyze the provided photo of a citizen-reported issue along with any user notes.
@@ -45,17 +56,6 @@ Output JSON format strictly with these exact keys:
 """
 
 
-def _extract_gemini_error(resp: httpx.Response) -> str:
-    try:
-        err = resp.json().get("error") or {}
-        msg = err.get("message")
-        if msg:
-            return str(msg).strip().replace("\n", " ")[:180]
-    except Exception:
-        pass
-    return (resp.text or "").strip().replace("\n", " ")[:180]
-
-
 async def analyze_complaint_image(
     photo_url: str,
     user_description: Optional[str] = None
@@ -64,11 +64,6 @@ async def analyze_complaint_image(
     Downloads the complaint photo from Supabase and passes it to Gemini Flash
     along with the user's description. Returns structured classification dictionary.
     """
-    settings = get_settings()
-    gemini_key = (settings.gemini_api_key or "").strip().strip('"').strip("'")
-    if not gemini_key:
-        raise ValueError("GEMINI_API_KEY is not configured in environment.")
-
     # 1. Fetch the image bytes
     async with httpx.AsyncClient(timeout=20.0) as client:
         img_resp = await client.get(photo_url)
@@ -77,6 +72,13 @@ async def analyze_complaint_image(
         img_bytes = img_resp.content
         content_type = img_resp.headers.get("content-type", "image/jpeg").split(";")[0]
 
+    return await analyze_image_bytes(img_bytes, content_type, user_description)
+
+
+async def analyze_image_bytes(img_bytes: bytes, content_type: str, user_description: str | None = None) -> dict:
+    gemini_key = (get_settings().gemini_api_key or "").strip().strip('"').strip("'")
+    if not gemini_key:
+        raise GeminiUnavailable("The Gemini API key is missing on the server.")
     img_b64 = base64.b64encode(img_bytes).decode("utf-8")
 
     # 2. Build Gemini prompt
@@ -103,55 +105,39 @@ async def analyze_complaint_image(
         }
     }
 
-    # 3. Call Gemini API with automatic model fallback for 503 / high-demand spikes
-    candidate_models = [
-        "gemini-3.5-flash-lite",
-        "gemini-3-flash-preview",
-        "gemini-3.1-flash-lite",
-        "gemini-3.6-flash",
-        "gemini-3.5-flash",
-        "gemini-flash-lite-latest",
-    ]
-
-    resp_json = None
-    last_error = None
-
     async with httpx.AsyncClient(timeout=25.0) as client:
-        for model in candidate_models:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
+        for model in GEMINI_MODELS:
+            url = f"{GEMINI_MODELS_URL}/{model}:generateContent"
             try:
-                logger.info(f"Calling Gemini model: {model}")
-                resp = await client.post(url, json=payload)
+                resp = await client.post(url, headers={"x-goog-api-key": gemini_key}, json=payload)
+            except httpx.RequestError as exc:
+                raise GeminiUnavailable("Could not reach the Gemini API.") from exc
 
-                if resp.status_code == 400 and "Unable to process input image" in resp.text:
-                    logger.warning(f"Corrupted or invalid image at {photo_url}: Gemini returned 400")
-                    return {
-                        "category": "other",
-                        "severity": "low",
-                        "confidence_score": 0.1,
-                        "ai_description": "Image could not be decoded by AI vision model (unsupported format or corrupted photo). Routed for manual review.",
-                        "hazard_assessment": "None",
-                        "is_civic_issue": False,
-                        "raw_response": {"error": "Unable to process input image"}
-                    }
-
-                if resp.status_code != 200:
-                    err_detail = _extract_gemini_error(resp)
-                    logger.warning(f"Model {model} returned {resp.status_code}: {err_detail}")
-                    last_error = f"{model} returned HTTP {resp.status_code}" + (f": {err_detail}" if err_detail else "")
-                    continue
-
+            if resp.is_success:
                 resp_json = resp.json()
-                logger.info(f"Model {model} successfully responded with 200 OK")
                 break
 
-            except Exception as e:
-                logger.warning(f"Model {model} call error: {e}")
-                last_error = str(e)
-                continue
+            reason = resp.text.casefold()
+            logger.warning("Gemini model %s returned HTTP %s", model, resp.status_code)
+            if "location is not supported" in reason or "not available in your country" in reason:
+                raise GeminiUnavailable("Google rejected the deployment location for Gemini.")
+            if resp.status_code in (401, 403) or "api_key_invalid" in reason:
+                raise GeminiUnavailable("Google rejected the server's Gemini credentials or permissions.")
 
-    if resp_json is None:
-        raise RuntimeError(f"All Gemini models failed. Last error: {last_error}")
+            if resp.status_code == 400 and "unable to process input image" in reason:
+                return {
+                    "category": "other",
+                    "severity": "low",
+                    "confidence_score": 0.1,
+                    "ai_description": "The photo could not be decoded. Sent for manual review.",
+                    "hazard_assessment": "None",
+                    "is_civic_issue": False,
+                    "raw_response": {"error": "Unable to process input image"}
+                }
+            if resp.status_code not in (404, 429) and resp.status_code < 500:
+                raise RuntimeError(f"Gemini rejected the classification request (HTTP {resp.status_code}).")
+        else:
+            raise GeminiUnavailable(f"No configured Gemini model was available (last HTTP {resp.status_code}).")
 
     # 4. Extract generated content
     try:
@@ -160,18 +146,8 @@ async def analyze_complaint_image(
             raise ValueError("No candidates returned from Gemini.")
         text_content = candidates[0]["content"]["parts"][0]["text"]
         result = json.loads(text_content)
-    except Exception as e:
-        logger.error(f"Failed to parse Gemini response: {e}, raw: {resp_json}")
-        # Graceful fallback
-        return {
-            "category": "other",
-            "severity": "low",
-            "confidence_score": 0.5,
-            "ai_description": user_description or "Unclassified municipal issue.",
-            "hazard_assessment": "None",
-            "is_civic_issue": True,
-            "raw_response": resp_json
-        }
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise RuntimeError("Gemini returned no usable assessment.") from exc
 
     # Validate & normalize fields
     valid_categories = {"pothole", "garbage", "streetlight", "water_leak", "other"}
@@ -191,6 +167,7 @@ async def analyze_complaint_image(
     is_civic = bool(result.get("is_civic_issue", True))
 
     return {
+        "model": model,
         "category": cat,
         "severity": sev,
         "confidence_score": conf,

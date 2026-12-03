@@ -338,6 +338,17 @@ content.addEventListener('click', (ev) => {
   if (!target) return;
   const { action, id } = target.dataset;
   if (action === 'refresh') return load();
+  if (action === 'check-gemini' && data?.role === 'admin') {
+    target.disabled = true;
+    target.textContent = 'Checking Gemini…';
+    api('diagnostics/gemini', 'POST').then(result => {
+      if (session() && data?.role === 'admin') showDialog('Gemini check',
+        `<p>The server classified the demo pothole photo as <strong>${esc(category(result.category))}</strong> using ${esc(result.model)}.</p>`);
+    }).catch(err => {
+      if (session() && data?.role === 'admin') showDialog('Gemini check', `<p class="error">${esc(err.message)}</p>`);
+    }).finally(() => { target.disabled = false; target.textContent = 'Check Gemini'; });
+    return;
+  }
   if (action === 'assign-area' && data?.role === 'admin') {
     const ward = data.wards.find(w => w.id === id);
     return form('Assign area officer', field(ward.name, select('officer_id',

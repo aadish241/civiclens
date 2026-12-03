@@ -16,7 +16,7 @@ import time
 import logging
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -40,7 +40,9 @@ from rate_limiter import (
 )
 from config import get_settings
 from database import supabase_admin
-from ai_service import analyze_complaint_image
+from ai_service import (
+    GEMINI_OUTAGE_NOTE, LEGACY_GEMINI_FAILURE, GeminiUnavailable, analyze_complaint_image, analyze_image_bytes,
+)
 from routing_service import route_and_assign_complaint
 from sla_scheduler import (
     check_and_escalate_sla_breaches,
@@ -101,27 +103,42 @@ async def run_complaint_pipeline(
         return routing_result
 
     except Exception as e:
-        logger.error(f"Complaint pipeline execution failed for {complaint_id}: {e}", exc_info=True)
+        outage = isinstance(e, GeminiUnavailable)
+        reason = str(e) if outage else "The complaint processing step failed."
+        logger.warning("Complaint %s processing failed (%s): %s", complaint_id, type(e).__name__, reason)
         try:
-            ward_id = None
+            failure = {
+                "status": "Low-Confidence", "category": "other",
+                "severity": None, "confidence_score": None,
+                "ai_description": GEMINI_OUTAGE_NOTE if outage else "Automatic assessment could not be completed. Your report is saved for review.",
+            }
             if latitude is not None and longitude is not None:
-                ward_id = supabase_admin.rpc("find_ward_for_point", {"lat": latitude, "lng": longitude}).execute().data
-            supabase_admin.table("complaints").update({
-                "ward_id": ward_id, "status": "Low-Confidence",
-                "category": "other",
-                "severity": "low",
-                "ai_description": f"Analysis encountered error: {str(e)[:150]}. Sent for human review.",
-            }).eq("id", complaint_id).eq("status", "Processing").execute()
-
-            supabase_admin.table("audit_logs").insert({
-                "complaint_id": complaint_id,
-                "actor_role": "system",
-                "action": "ai_pipeline_failed",
-                "notes": f"AI pipeline error: {str(e)[:200]}"
-            }).execute()
+                try:
+                    failure["ward_id"] = supabase_admin.rpc("find_ward_for_point", {"lat": latitude, "lng": longitude}).execute().data
+                except Exception:
+                    logger.warning("Ward lookup unavailable for %s", complaint_id)
+            changed = supabase_admin.table("complaints").update(failure).eq("id", complaint_id).eq("status", "Processing").execute()
+            if changed.data:
+                supabase_admin.table("audit_logs").insert({
+                    "complaint_id": complaint_id, "actor_role": "system",
+                    "action": "ai_pipeline_failed", "notes": reason,
+                }).execute()
         except Exception:
-            pass
-        return {"error": str(e), "complaint_id": complaint_id}
+            logger.warning("Could not record classification failure for %s", complaint_id)
+        return {"error": reason, "complaint_id": complaint_id, "provider_unavailable": outage}
+
+
+def requeue_provider_failure():
+    """Retry one saved provider failure per interval. Never reopen a reviewed ticket."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
+    records = (supabase_admin.table("complaints").select("id,status,updated_at,ai_description")
+               .in_("status", ["Low-Confidence", "Processing"]).lt("updated_at", cutoff)
+               .or_(f'ai_description.eq."{GEMINI_OUTAGE_NOTE}",ai_description.like."{LEGACY_GEMINI_FAILURE}%"')
+               .order("updated_at").limit(1).execute()).data
+    for item in records:
+        (supabase_admin.table("complaints").update({"category": "pending", "status": "Submitted"})
+         .eq("id", item["id"]).eq("status", item["status"]).eq("updated_at", item["updated_at"])
+         .eq("ai_description", item["ai_description"]).execute())
 
 
 async def poll_unprocessed_complaints():
@@ -131,8 +148,15 @@ async def poll_unprocessed_complaints():
     mobile devices via Supabase cloud storage/database, classifying them in 2-4 seconds.
     """
     logger.info("Autonomous AI complaint worker started — watching Supabase for pending submissions...")
+    next_recovery = 0
     while True:
         try:
+            if time.monotonic() >= next_recovery:
+                next_recovery = time.monotonic() + 900
+                try:
+                    await asyncio.to_thread(requeue_provider_failure)
+                except Exception:
+                    logger.warning("Could not check for saved Gemini failures")
             res = (
                 supabase_admin.table("complaints")
                 .select("id, photo_url, description, latitude, longitude")
@@ -241,6 +265,22 @@ async def root_redirect():
 async def health_check():
     """Basic health probe."""
     return HealthResponse()
+
+
+@app.post("/api/admin/diagnostics/gemini", dependencies=[Depends(limit_staff_ip)])
+async def check_gemini(request: Request, response: Response, admin=Depends(active_admin)):
+    """Check Gemini from this server with the bundled demo photo, without creating a complaint."""
+    limit_ai_trigger(request, response, admin["id"])
+    photo = Path(__file__).resolve().parents[1] / "demo" / "thapar" / "pothole.jpg"
+    try:
+        result = await analyze_image_bytes(photo.read_bytes(), "image/jpeg")
+    except GeminiUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except (RuntimeError, OSError, ValueError) as exc:
+        raise HTTPException(502, "The demo image did not receive a usable Gemini assessment.") from exc
+    if "model" not in result:
+        raise HTTPException(502, "Gemini could not assess the demo photo.")
+    return {key: result[key] for key in ("model", "category", "confidence_score")}
 
 
 # ---------------------------------------------------------------------------
@@ -554,6 +594,7 @@ async def get_complaint_detail(complaint_id: str):
     "/api/complaints/{complaint_id}/classify",
     tags=["Complaints"],
     summary="Trigger or re-run AI classification and routing on an existing complaint",
+    responses={503: {"description": "Gemini unavailable. The saved report can be retried."}},
     dependencies=[Depends(limit_staff_ip)],
 )
 async def classify_complaint_endpoint(
@@ -592,6 +633,8 @@ async def classify_complaint_endpoint(
         latitude=c.get("latitude"),
         longitude=c.get("longitude"),
     )
+    if result.get("provider_unavailable"):
+        raise HTTPException(503, result["error"])
     return result
 
 

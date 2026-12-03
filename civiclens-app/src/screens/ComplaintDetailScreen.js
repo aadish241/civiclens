@@ -285,6 +285,12 @@ export default function ComplaintDetailScreen({ route, navigation }) {
     label: complaint.status,
   };
   const currentStepIndex = LIFECYCLE_STEPS.indexOf(complaint.status);
+  const assessmentUnavailable =
+    complaint.ai_description?.startsWith('Analysis encountered error:') ||
+    complaint.ai_description?.startsWith('Gemini was unavailable.') ||
+    complaint.ai_description?.startsWith('Automatic assessment could not be completed.');
+  const awaitingAssessment = assessmentUnavailable &&
+    ['Submitted', 'Processing', 'Low-Confidence'].includes(complaint.status);
   const isSpecialStatus = ['Escalated', 'Reopened', 'Low-Confidence', 'Processing'].includes(
     complaint.status
   );
@@ -307,7 +313,9 @@ export default function ComplaintDetailScreen({ route, navigation }) {
               <Text style={[styles.statusLabel, { color: config.color }]}>{config.label}</Text>
               {complaint.status === 'Low-Confidence' ? (
                 <Text style={styles.statusSubtext}>
-                  Flagged as private space or non-civic item. In triage queue.
+                  {awaitingAssessment
+                    ? 'Automatic assessment was unavailable. Your report is saved for review.'
+                    : 'A ward officer will review the classification.'}
                 </Text>
               ) : complaint.status === 'Assigned' ? (
                 <Text style={styles.statusSubtext}>
@@ -486,21 +494,22 @@ export default function ComplaintDetailScreen({ route, navigation }) {
             <View style={styles.metaCell}>
               <Text style={styles.metaHeader}>Category</Text>
               <Text style={styles.metaContent}>
-                {complaint.category === 'pending' ? '⏳ Classifying…' : complaint.category}
+                {complaint.category === 'pending' ? '⏳ Classifying…' : awaitingAssessment ? 'Awaiting review' : complaint.category}
               </Text>
             </View>
 
             <View style={styles.metaCell}>
               <Text style={styles.metaHeader}>Severity</Text>
               <Text style={styles.metaContent}>
-                {complaint.severity === 'high' ? '🔴 High' : complaint.severity === 'medium' ? '🟡 Medium' : '🟢 Low'}
+                {awaitingAssessment || !complaint.severity ? 'Unassessed' :
+                  complaint.severity === 'high' ? '🔴 High' : complaint.severity === 'medium' ? '🟡 Medium' : '🟢 Low'}
               </Text>
             </View>
 
             <View style={styles.metaCell}>
               <Text style={styles.metaHeader}>Confidence</Text>
               <Text style={styles.metaContent}>
-                {complaint.confidence_score != null
+                {!awaitingAssessment && complaint.confidence_score != null
                   ? `${Math.round(complaint.confidence_score * 100)}%`
                   : 'N/A'}
               </Text>
@@ -570,9 +579,9 @@ export default function ComplaintDetailScreen({ route, navigation }) {
         </View>
 
         {/* AI Municipal Assessment Card */}
-        {(complaint.ai_description || complaint.description) && (
+        {((complaint.ai_description && !assessmentUnavailable) || complaint.description) && (
           <View style={styles.card}>
-            {complaint.ai_description && (
+            {complaint.ai_description && !assessmentUnavailable && (
               <View style={{ marginBottom: complaint.description ? Spacing.md : 0 }}>
                 <View style={styles.aiBadgeRow}>
                   <Text style={styles.aiBadgeText}>🤖 Gemini Multimodal Analysis</Text>
