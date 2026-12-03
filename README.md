@@ -194,7 +194,7 @@ The overview groups complaints by submission date in India Standard Time. SLA co
 The repository includes [`render.yaml`](render.yaml) to deploy **both** the FastAPI APIs (`/docs`, `/api/...`) and the mounted Admin/Officer Dashboard (`/admin/`) together on Render's free web tier (backed by cloud Supabase):
 
 1. Create a **New -> Blueprint** (or **Web Service**) on Render connected to this repository (keep **Root Directory** blank at repo root so `/admin` can mount `admin-dashboard/`).
-2. Confirm Build Command (`pip install --upgrade pip && pip install -r backend/requirements.txt`) and Start Command (`cd backend && uvicorn main:app --host 0.0.0.0 --port $PORT`).
+2. Confirm Build Command (`pip install --upgrade pip && pip install --prefer-binary -r backend/requirements.txt`) and Start Command (`cd backend && uvicorn main:app --host 0.0.0.0 --port $PORT`; `.python-version` pins Python `3.13` so wheels install without Rust compilation).
 3. Set the secret environment variables in Render (`SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `GEMINI_API_KEY`); `TRUST_PROXY_HEADERS=true` and `RATE_LIMIT_ENABLED=true` are preconfigured in `render.yaml`.
 4. Point `EXPO_PUBLIC_API_URL` in `civiclens-app/.env` to your `https://<service>.onrender.com` URL so mobile clients reach the hosted backend over HTTPS.
 
