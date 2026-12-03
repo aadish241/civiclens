@@ -24,10 +24,11 @@ OUTAGE_NOTE = "Automatic classification is temporarily unavailable. Your report 
 GEMINI_OUTAGE_NOTE = "Gemini was unavailable. Your report is saved for review."
 LEGACY_GEMINI_FAILURE = "Analysis encountered error: All Gemini models failed."
 MAX_BYTES = 12 * 1024 * 1024
+NO_VISIBLE_ISSUE = "No municipal issue is visible in this photo."
 LABELS = {
     "pothole": "road surface damage", "garbage": "uncollected waste",
-    "streetlight": "a streetlight issue", "water_leak": "a water or drainage leak",
-    "other": "another public infrastructure issue", "unrelated": "an unrelated scene",
+    "streetlight": "streetlight damage", "water_leak": "water or drainage leak",
+    "other": "public infrastructure damage", "unrelated": "an unrelated scene",
 }
 SEVERITIES = ("low", "medium", "high")
 inference_slot = asyncio.Semaphore(1)
@@ -56,11 +57,15 @@ category: pothole (including road damage), garbage, streetlight, water_leak (inc
 overflowing drains), or other (including other civic defects and unrelated photos).
 severity: low for minor impact, medium for impaired use, high for a serious visible hazard.
 confidence_score: a number from 0 to 1 for the category, lower when the evidence is ambiguous.
-ai_description: one or two plain-English sentences describing the actual objects, their condition
-and the visible issue. For unrelated photos, briefly explain what is visible. Avoid names of models,
-identifying people, guessed locations, unverifiable causes and stock category summaries.
+ai_description: write a municipal complaint summary in 4 to 12 words. Name the visible defect
+and one useful detail, e.g. "Broken asphalt around a pothole at the curb." or
+"Uncollected garbage is blocking the footpath." Only use details visible in this photo.
+Omit scenery, object inventories, possible consequences, advice, and model names.
+If no municipal issue is visible, write exactly "No municipal issue is visible in this photo."
 hazard_assessment: a short specific potential public risk if supported by the image, otherwise null.
-is_civic_issue: true for a plausible public infrastructure or sanitation issue, false for unrelated images."""
+is_civic_issue: true for a visible or plausible public infrastructure or sanitation issue.
+Use false for random snapshots, indoor objects, selfies, or ordinary street scenes without a visible issue.
+A citizen note alone cannot turn an unrelated image into a municipal complaint."""
 
 
 def _vision_image(raw):
@@ -127,10 +132,8 @@ async def _assess(raw, note):
     result = assessment.model_dump()
     if not assessment.is_civic_issue:
         result.update(category="other", severity=None)
-    description = "AI Classifier: " + assessment.ai_description
-    if assessment.is_civic_issue and assessment.hazard_assessment:
-        description += " " + assessment.hazard_assessment
-    return {**result, "model": VISION_MODEL, "ai_description": description}
+    summary = assessment.ai_description if assessment.is_civic_issue else NO_VISIBLE_ISSUE
+    return {**result, "model": VISION_MODEL, "ai_description": "AI Classifier: " + summary}
 
 
 @lru_cache(maxsize=1)
@@ -179,9 +182,9 @@ def _classify(raw):
     severity = None
     if civic:
         severity = SEVERITIES[int((vectors[f"severity_{label}"] @ embedding).argmax())]
-        description = f"AI Classifier matched this photo to {LABELS[label]}. Estimated priority: {severity}."
+        description = f"AI Classifier: Possible {LABELS[label]}."
     else:
-        description = "AI Classifier found no clear civic issue in this photo. A ward officer will review it."
+        description = "AI Classifier: " + NO_VISIBLE_ISSUE
     return {
         "model": MODEL_NAME, "category": label if civic else "other", "severity": severity,
         "confidence_score": float(weights[best] / weights.sum()),
